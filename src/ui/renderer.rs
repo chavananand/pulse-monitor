@@ -1,9 +1,12 @@
 //! Direct2D + DirectWrite + DirectComposition hardware-accelerated widget renderer.
 //!
+//! Design: three open rows on one glass plate. Each row is a label, a large light
+//! numeral and a live trace of recent history whose color follows load (see `theme`).
+//!
 //! Hot-path rule: drawing a frame creates no COM objects. Text layouts are cached per
-//! on-screen slot and rebuilt only when their string changes; sparkline geometry is
-//! cached per series in local coordinates and rebuilt only when its samples change;
-//! gradient brushes are created once per accent.
+//! on-screen slot and rebuilt only when their string changes; trace geometry is cached
+//! per row in local coordinates and rebuilt only when its samples change; colors change
+//! per frame through `SetColor` on long-lived brushes.
 
 use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
@@ -34,10 +37,11 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -47,23 +51,24 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
     IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{Interface, Result, w};
+use windows::core::{HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::hardware::GpuMetrics;
+use crate::hardware::{CpuMetrics, GpuMetrics, MemoryMetrics};
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
-    self, CARD_RADIUS, COMPACT_CARD_HEIGHT, EXPANDED_CARD_HEIGHT, HIGH_LOAD_THRESHOLD,
-    OUTER_PAD_TOP, OUTER_PAD_X, Palette, SECTION_GAP, SECTION_TOP_Y, WIDGET_WIDTH,
-    WINDOW_CORNER_RADIUS,
+    self, HEADER_HEIGHT, PAD_X, Palette, ROW_DETAIL_HEIGHT, ROW_GAP, ROW_HEIGHT, TRACE_HEIGHT,
+    WIDGET_WIDTH, WINDOW_CORNER_RADIUS, load_color,
 };
 
 /// Headline value shown when its sensor is unavailable. Secondary fields are omitted
 /// instead, so the widget never shows "N/A".
 const NO_VALUE: &str = "—";
-/// Separator between secondary fields, e.g. "61°C  ·  5.2 / 8 GB".
-const PART_SEPARATOR: &str = "  ·  ";
+/// Gap between secondary fields: two en spaces, so fields read as separate figures.
+const PART_SEPARATOR: &str = "\u{2002}\u{2002}";
+/// Size of the "%" after a numeral: small, so the number carries the row.
+const VALUE_SUFFIX_SIZE: f32 = 13.0;
 
 /// Appends `part` to `out`, preceded by a separator when `out` already has content.
 fn push_part(out: &mut String, part: std::fmt::Arguments<'_>) {
@@ -73,7 +78,15 @@ fn push_part(out: &mut String, part: std::fmt::Arguments<'_>) {
     let _ = out.write_fmt(part);
 }
 
-/// GPU inline metadata: temperature and VRAM, each only when available.
+/// CPU meta line: temperature (when a sensor exists), clock and package power.
+fn format_cpu_meta(out: &mut String, cpu: &CpuMetrics) {
+    if let Some(t) = cpu.temperature_c {
+        push_part(out, format_args!("{t:.0}°C"));
+    }
+    format_clock_power(out, cpu.clock_mhz, cpu.power_watts);
+}
+
+/// GPU meta line: temperature and VRAM, each only when available.
 fn format_gpu_meta(out: &mut String, gpu: &GpuMetrics) {
     if let Some(t) = gpu.temperature_c {
         push_part(out, format_args!("{t:.0}°C"));
@@ -85,7 +98,14 @@ fn format_gpu_meta(out: &mut String, gpu: &GpuMetrics) {
     }
 }
 
-/// Expanded detail line: clock and power, each only when available.
+/// RAM meta line: used of total.
+fn format_ram_meta(out: &mut String, mem: &MemoryMetrics) {
+    if let (Some(used), Some(total)) = (mem.used_gb(), mem.total_gb()) {
+        push_part(out, format_args!("{used:.1} / {total:.0} GB"));
+    }
+}
+
+/// Clock and power, each only when available.
 fn format_clock_power(out: &mut String, clock_mhz: Option<u32>, power_watts: Option<f32>) {
     match clock_mhz {
         Some(mhz) if mhz >= 1000 => {
@@ -99,115 +119,47 @@ fn format_clock_power(out: &mut String, clock_mhz: Option<u32>, power_watts: Opt
     }
 }
 
-/// Sparkline height in DIPs. Fixed so gradient brushes can be built once in local space.
-const SPARK_HEIGHT: f32 = 19.0;
-
-// Card indices: select per-card text slots and sparkline caches.
-const CARD_CPU: usize = 0;
-const CARD_GPU: usize = 1;
-const CARD_RAM: usize = 2;
-const CARD_COUNT: usize = 3;
+// Rows: select per-row text slots and trace caches.
+const ROW_CPU: usize = 0;
+const ROW_GPU: usize = 1;
+const ROW_RAM: usize = 2;
+const ROW_COUNT: usize = 3;
 
 // Text slots. Each on-screen text position owns one cached layout, and always uses
 // the same format, box size and typography, so only its string can invalidate it.
-const SLOT_HEADER: usize = 0;
 const FIELD_LABEL: usize = 0;
 const FIELD_META: usize = 1;
 const FIELD_VALUE: usize = 2;
 const FIELD_DETAIL_LEFT: usize = 3;
 const FIELD_DETAIL_RIGHT: usize = 4;
-const FIELDS_PER_CARD: usize = 5;
-const TEXT_SLOT_COUNT: usize = 1 + CARD_COUNT * FIELDS_PER_CARD;
+const FIELDS_PER_ROW: usize = 5;
+const TEXT_SLOT_COUNT: usize = ROW_COUNT * FIELDS_PER_ROW;
 
-const fn card_slot(card: usize, field: usize) -> usize {
-    1 + card * FIELDS_PER_CARD + field
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Accent {
-    Cpu,
-    Gpu,
-    Ram,
-    Warn,
-}
-
-impl Accent {
-    /// Card accent, switching to the warning accent under high load.
-    fn for_load(normal: Accent, pct: f32) -> Accent {
-        if pct >= HIGH_LOAD_THRESHOLD {
-            Accent::Warn
-        } else {
-            normal
-        }
-    }
-
-    fn color(self) -> D2D1_COLOR_F {
-        match self {
-            Accent::Cpu => Palette::CPU_ACCENT,
-            Accent::Gpu => Palette::GPU_ACCENT,
-            Accent::Ram => Palette::RAM_ACCENT,
-            Accent::Warn => Palette::WARN_ACCENT,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CardLayout {
-    y: f32,
-    w: f32,
-    h: f32,
-    expand: f32,
+const fn row_slot(row: usize, field: usize) -> usize {
+    row * FIELDS_PER_ROW + field
 }
 
 struct Brushes {
-    backdrop_acrylic: ID2D1SolidColorBrush,
-    backdrop_fallback: ID2D1SolidColorBrush,
+    plate_acrylic: ID2D1SolidColorBrush,
+    plate_fallback: ID2D1SolidColorBrush,
     outer_border: ID2D1SolidColorBrush,
-    card_bg: ID2D1SolidColorBrush,
-    card_border: ID2D1SolidColorBrush,
     hover_pill: ID2D1SolidColorBrush,
-    text_primary: ID2D1SolidColorBrush,
-    text_secondary: ID2D1SolidColorBrush,
-    text_muted: ID2D1SolidColorBrush,
-    track_bg: ID2D1SolidColorBrush,
-    cpu_accent: ID2D1SolidColorBrush,
-    gpu_accent: ID2D1SolidColorBrush,
-    ram_accent: ID2D1SolidColorBrush,
-    warn_accent: ID2D1SolidColorBrush,
-    live_dot: ID2D1SolidColorBrush,
+    ink: ID2D1SolidColorBrush,
+    mist: ID2D1SolidColorBrush,
+    faint: ID2D1SolidColorBrush,
+    baseline: ID2D1SolidColorBrush,
+    /// Recolored per draw: trace strokes and the status dot.
+    accent: ID2D1SolidColorBrush,
+    /// Recolored per draw: details text faded in during the expand animation.
     scratch: ID2D1SolidColorBrush,
-    /// Sparkline area fills, top (0,0) to bottom (0, SPARK_HEIGHT) in local space.
-    cpu_fill: ID2D1LinearGradientBrush,
-    gpu_fill: ID2D1LinearGradientBrush,
-    ram_fill: ID2D1LinearGradientBrush,
-    warn_fill: ID2D1LinearGradientBrush,
-}
-
-impl Brushes {
-    fn accent(&self, accent: Accent) -> &ID2D1SolidColorBrush {
-        match accent {
-            Accent::Cpu => &self.cpu_accent,
-            Accent::Gpu => &self.gpu_accent,
-            Accent::Ram => &self.ram_accent,
-            Accent::Warn => &self.warn_accent,
-        }
-    }
-
-    fn fill(&self, accent: Accent) -> &ID2D1LinearGradientBrush {
-        match accent {
-            Accent::Cpu => &self.cpu_fill,
-            Accent::Gpu => &self.gpu_fill,
-            Accent::Ram => &self.ram_fill,
-            Accent::Warn => &self.warn_fill,
-        }
-    }
+    /// Area under a trace, top (0,0) to baseline (0, TRACE_HEIGHT) in local space.
+    trace_fill: ID2D1LinearGradientBrush,
 }
 
 struct TextStyles {
-    header: IDWriteTextFormat,
-    section_label: IDWriteTextFormat,
-    inline_meta: IDWriteTextFormat,
-    value_right: IDWriteTextFormat,
+    label: IDWriteTextFormat,
+    meta: IDWriteTextFormat,
+    value: IDWriteTextFormat,
     detail_left: IDWriteTextFormat,
     detail_right: IDWriteTextFormat,
     tabular: IDWriteTypography,
@@ -220,7 +172,7 @@ struct CachedText {
     layout: Option<IDWriteTextLayout>,
 }
 
-/// Sparkline geometry in local coordinates, keyed by the samples it was built from.
+/// Trace geometry in local coordinates, keyed by the samples it was built from.
 struct SparkCache {
     data: [f32; SPARKLINE_CAPACITY],
     count: usize,
@@ -255,6 +207,25 @@ struct RenderStats {
     sparklines_built: usize,
 }
 
+/// Where one metric row sits, and how far the expand animation has progressed.
+#[derive(Clone, Copy)]
+struct RowFrame {
+    row: usize,
+    y: f32,
+    expand: f32,
+}
+
+impl RowFrame {
+    fn width() -> f32 {
+        WIDGET_WIDTH - PAD_X * 2.0
+    }
+
+    /// Opacity of the details line: hidden until a quarter into the expand animation.
+    fn detail_alpha(self) -> f32 {
+        ((self.expand - 0.25) / 0.75).clamp(0.0, 1.0)
+    }
+}
+
 pub struct D2DRenderer {
     d2d_factory: ID2D1Factory1,
     d2d_ctx: ID2D1DeviceContext,
@@ -272,7 +243,7 @@ pub struct D2DRenderer {
     scratch_utf16: Vec<u16>,
     spark_buf: [f32; SPARKLINE_CAPACITY],
     text_cache: [CachedText; TEXT_SLOT_COUNT],
-    spark_cache: [SparkCache; CARD_COUNT],
+    spark_cache: [SparkCache; ROW_COUNT],
     #[cfg(test)]
     stats: RenderStats,
 }
@@ -405,67 +376,18 @@ impl D2DRenderer {
             }));
 
             let expand = animator.expand_progress();
+            self.draw_plate(acrylic_active, logical_height);
+            self.draw_header(animator.toggle_hover(), expand, state.initialized, paused);
 
-            // 1. Background glass plate & 1px inner hairline border
-            let bg_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: WIDGET_WIDTH,
-                    bottom: logical_height,
-                },
-                radiusX: WINDOW_CORNER_RADIUS,
-                radiusY: WINDOW_CORNER_RADIUS,
-            };
-            let bg_brush = if acrylic_active {
-                &self.brushes.backdrop_acrylic
-            } else {
-                &self.brushes.backdrop_fallback
-            };
-            self.d2d_ctx.FillRoundedRectangle(&bg_rect, bg_brush);
-
-            let border_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: WIDGET_WIDTH - 0.5,
-                    bottom: logical_height - 0.5,
-                },
-                radiusX: WINDOW_CORNER_RADIUS - 0.5,
-                radiusY: WINDOW_CORNER_RADIUS - 0.5,
-            };
-            self.d2d_ctx
-                .DrawRoundedRectangle(&border_rect, &self.brushes.outer_border, 1.0, None);
-
-            // 2. Header
-            self.draw_header(animator.toggle_hover(), expand, state.initialized, paused)?;
-
-            // 3. Three primary metric sections
-            let card_h =
-                COMPACT_CARD_HEIGHT + (EXPANDED_CARD_HEIGHT - COMPACT_CARD_HEIGHT) * expand;
-            let card_w = WIDGET_WIDTH - OUTER_PAD_X * 2.0;
-
-            let y_cpu = SECTION_TOP_Y;
-            let y_gpu = y_cpu + card_h + SECTION_GAP;
-            let y_ram = y_gpu + card_h + SECTION_GAP;
-
-            let cpu_layout = CardLayout {
-                y: y_cpu,
-                w: card_w,
-                h: card_h,
+            let step = ROW_HEIGHT + ROW_DETAIL_HEIGHT * expand + ROW_GAP;
+            let frame = |row: usize| RowFrame {
+                row,
+                y: HEADER_HEIGHT + step * row as f32,
                 expand,
             };
-            let gpu_layout = CardLayout {
-                y: y_gpu,
-                ..cpu_layout
-            };
-            let ram_layout = CardLayout {
-                y: y_ram,
-                ..cpu_layout
-            };
-            self.draw_cpu_section(state, animator, cpu_layout)?;
-            self.draw_gpu_section(state, animator, gpu_layout)?;
-            self.draw_ram_section(state, animator, ram_layout)?;
+            self.draw_cpu_row(state, animator, frame(ROW_CPU))?;
+            self.draw_gpu_row(state, animator, frame(ROW_GPU))?;
+            self.draw_ram_row(state, animator, frame(ROW_RAM))?;
 
             self.d2d_ctx.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -474,47 +396,63 @@ impl D2DRenderer {
         }
     }
 
-    unsafe fn draw_header(
-        &mut self,
-        toggle_hover: f32,
-        expand: f32,
-        initialized: bool,
-        paused: bool,
-    ) -> Result<()> {
+    /// Glass plate with a 1 px inner hairline.
+    unsafe fn draw_plate(&self, acrylic_active: bool, height: f32) {
         unsafe {
-            // Subtle status indicator dot (mint when live, amber when paused, muted while sampling)
-            let dot_center = Vector2 {
-                x: OUTER_PAD_X + 3.0,
-                y: OUTER_PAD_TOP + 10.0,
+            let plate = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: WIDGET_WIDTH,
+                    bottom: height,
+                },
+                radiusX: WINDOW_CORNER_RADIUS,
+                radiusY: WINDOW_CORNER_RADIUS,
             };
+            let brush = if acrylic_active {
+                &self.brushes.plate_acrylic
+            } else {
+                &self.brushes.plate_fallback
+            };
+            self.d2d_ctx.FillRoundedRectangle(&plate, brush);
+
+            let edge = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: WIDGET_WIDTH - 0.5,
+                    bottom: height - 0.5,
+                },
+                radiusX: WINDOW_CORNER_RADIUS - 0.5,
+                radiusY: WINDOW_CORNER_RADIUS - 0.5,
+            };
+            self.d2d_ctx
+                .DrawRoundedRectangle(&edge, &self.brushes.outer_border, 1.0, None);
+        }
+    }
+
+    /// Status dot (calm when live, warm when paused, faint while the first sample is
+    /// pending) and the expand chevron. No wordmark: the plate speaks for itself.
+    unsafe fn draw_header(&self, toggle_hover: f32, expand: f32, initialized: bool, paused: bool) {
+        unsafe {
+            let dot_color = if paused {
+                Palette::WARM
+            } else if initialized {
+                Palette::CALM
+            } else {
+                Palette::FAINT
+            };
+            self.brushes.accent.SetColor(&dot_color);
             let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: dot_center,
+                point: Vector2 {
+                    x: PAD_X + 2.5,
+                    y: HEADER_HEIGHT * 0.5 + 1.0,
+                },
                 radiusX: 2.5,
                 radiusY: 2.5,
             };
-            let dot_brush = if paused {
-                &self.brushes.warn_accent
-            } else if initialized {
-                &self.brushes.live_dot
-            } else {
-                &self.brushes.text_muted
-            };
-            self.d2d_ctx.FillEllipse(&dot, dot_brush);
+            self.d2d_ctx.FillEllipse(&dot, &self.brushes.accent);
 
-            // Minimal wordmark
-            self.draw_text(
-                SLOT_HEADER,
-                "PULSE",
-                OUTER_PAD_X + 11.0,
-                OUTER_PAD_TOP + 2.5,
-                80.0,
-                16.0,
-                &self.styles.header.clone(),
-                &self.brushes.text_secondary.clone(),
-                false,
-            )?;
-
-            // Compact / Expanded toggle button
             let tr = theme::toggle_button_rect();
             if toggle_hover > 0.01 {
                 self.brushes.hover_pill.SetOpacity(toggle_hover);
@@ -532,556 +470,259 @@ impl D2DRenderer {
                     .FillRoundedRectangle(&pill, &self.brushes.hover_pill);
             }
 
-            // Vector chevron that smoothly flips from down (compact) to up (expanded)
+            // Chevron flips smoothly from down (compact) to up (expanded).
             let cx = (tr.left + tr.right) * 0.5;
             let cy = (tr.top + tr.bottom) * 0.5;
-            let dy = 2.0 * (1.0 - 2.0 * expand); // +2 when down, -2 when up
-            let dx = 3.8;
-            let stroke_brush = if toggle_hover > 0.5 {
-                &self.brushes.text_primary
+            let dy = 2.0 * (1.0 - 2.0 * expand);
+            let dx = 3.6;
+            let brush = if toggle_hover > 0.5 {
+                &self.brushes.ink
             } else {
-                &self.brushes.text_secondary
+                &self.brushes.faint
             };
-
-            self.d2d_ctx.DrawLine(
-                Vector2 {
-                    x: cx - dx,
-                    y: cy - dy * 0.5,
-                },
-                Vector2 {
-                    x: cx,
-                    y: cy + dy * 0.5,
-                },
-                stroke_brush,
-                1.35,
-                &self.round_stroke,
-            );
-            self.d2d_ctx.DrawLine(
-                Vector2 {
-                    x: cx,
-                    y: cy + dy * 0.5,
-                },
-                Vector2 {
-                    x: cx + dx,
-                    y: cy - dy * 0.5,
-                },
-                stroke_brush,
-                1.35,
-                &self.round_stroke,
-            );
-
-            Ok(())
+            let left = Vector2 {
+                x: cx - dx,
+                y: cy - dy * 0.5,
+            };
+            let mid = Vector2 {
+                x: cx,
+                y: cy + dy * 0.5,
+            };
+            let right = Vector2 {
+                x: cx + dx,
+                y: cy - dy * 0.5,
+            };
+            self.d2d_ctx
+                .DrawLine(left, mid, brush, 1.3, &self.round_stroke);
+            self.d2d_ctx
+                .DrawLine(mid, right, brush, 1.3, &self.round_stroke);
         }
     }
 
-    unsafe fn draw_card_frame(&self, x: f32, y: f32, w: f32, h: f32) {
-        unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                },
-                radiusX: CARD_RADIUS,
-                radiusY: CARD_RADIUS,
-            };
-            self.d2d_ctx
-                .FillRoundedRectangle(&rr, &self.brushes.card_bg);
-            self.d2d_ctx
-                .DrawRoundedRectangle(&rr, &self.brushes.card_border, 1.0, None);
-        }
-    }
-
-    unsafe fn draw_progress_bar(&self, x: f32, y: f32, w: f32, pct: f32, accent: Accent) {
-        unsafe {
-            let h = 3.5;
-            let r = h * 0.5;
-            let track = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                },
-                radiusX: r,
-                radiusY: r,
-            };
-            self.d2d_ctx
-                .FillRoundedRectangle(&track, &self.brushes.track_bg);
-
-            let clamped = pct.clamp(0.0, 100.0);
-            if clamped > 0.4 {
-                let fill_w = (w * (clamped / 100.0)).max(h);
-                let fill = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: x,
-                        top: y,
-                        right: x + fill_w.min(w),
-                        bottom: y + h,
-                    },
-                    radiusX: r,
-                    radiusY: r,
-                };
-                self.d2d_ctx
-                    .FillRoundedRectangle(&fill, self.brushes.accent(accent));
-            }
-        }
-    }
-
-    unsafe fn draw_cpu_section(
+    unsafe fn draw_cpu_row(
         &mut self,
         state: &MonitorState,
         animator: &UiAnimator,
-        layout: CardLayout,
+        frame: RowFrame,
     ) -> Result<()> {
-        let CardLayout { y, w, h, expand } = layout;
-        let snap = &state.snapshot;
-        let initialized = state.initialized;
-        let card = CARD_CPU;
+        let cpu = &state.snapshot.cpu;
+        let value = state
+            .initialized
+            .then(|| cpu.utilization_pct.map(|_| animator.cpu_pct()));
         unsafe {
-            let x = OUTER_PAD_X;
-            self.draw_card_frame(x, y, w, h);
-
-            let inner_x = x + 10.0;
-            let inner_w = w - 20.0;
-
-            self.draw_text(
-                card_slot(card, FIELD_LABEL),
-                "CPU",
-                inner_x,
-                y + 6.5,
-                34.0,
-                18.0,
-                &self.styles.section_label.clone(),
-                &self.brushes.text_primary.clone(),
-                false,
-            )?;
-
-            // Temperature inline next to CPU label
+            self.draw_row_head(frame, "CPU", value.flatten())?;
             self.scratch_str.clear();
-            let temp_brush = if !initialized {
-                self.scratch_str.push_str("Sampling…");
-                self.brushes.text_muted.clone()
-            } else {
-                if let Some(t) = snap.cpu.temperature_c {
-                    let _ = write!(self.scratch_str, "{:.0}°C", t);
-                }
-                self.brushes.text_secondary.clone()
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_META),
-                inner_x + 34.0,
-                y + 7.5,
-                80.0,
-                16.0,
-                &self.styles.inline_meta.clone(),
-                &temp_brush,
-                true,
-            )?;
-
-            // Utilization % right-aligned
-            let anim_pct = if initialized { animator.cpu_pct() } else { 0.0 };
-            self.scratch_str.clear();
-            let val_brush = if !initialized {
-                self.scratch_str.push_str("···");
-                self.brushes.text_muted.clone()
-            } else {
-                match snap.cpu.utilization_pct {
-                    Some(_) => {
-                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                        self.brushes.text_primary.clone()
-                    }
-                    None => {
-                        self.scratch_str.push_str(NO_VALUE);
-                        self.brushes.text_muted.clone()
-                    }
-                }
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_VALUE),
-                inner_x + inner_w - 64.0,
-                y + 5.0,
-                64.0,
-                20.0,
-                &self.styles.value_right.clone(),
-                &val_brush,
-                true,
-            )?;
-
-            let accent = Accent::for_load(Accent::Cpu, anim_pct);
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
-
-            if expand > 0.25 {
-                let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
-                let label = if initialized {
-                    snap.cpu.name.as_deref().unwrap_or("Processor")
-                } else {
-                    "Initializing sensors…"
-                };
-                self.draw_expanded_details(
-                    card,
-                    inner_x,
-                    y + 36.0,
-                    inner_w,
-                    initialized,
-                    label,
-                    snap.cpu.clock_mhz,
-                    snap.cpu.power_watts,
-                    &state.cpu_history,
-                    accent,
-                    alpha,
-                )?;
+            if state.initialized {
+                format_cpu_meta(&mut self.scratch_str, cpu);
             }
-
-            Ok(())
+            self.draw_row_meta(frame)?;
+            self.draw_trace(frame, &state.cpu_history, value.flatten())?;
+            if frame.detail_alpha() > 0.0 {
+                let name = cpu.name.as_deref().unwrap_or("");
+                self.draw_detail(frame, FIELD_DETAIL_LEFT, name)?;
+            }
         }
+        Ok(())
     }
 
-    unsafe fn draw_gpu_section(
+    unsafe fn draw_gpu_row(
         &mut self,
         state: &MonitorState,
         animator: &UiAnimator,
-        layout: CardLayout,
+        frame: RowFrame,
     ) -> Result<()> {
-        let CardLayout { y, w, h, expand } = layout;
-        let snap = &state.snapshot;
-        let initialized = state.initialized;
-        let card = CARD_GPU;
+        let gpu = &state.snapshot.gpu;
+        let value = state
+            .initialized
+            .then(|| gpu.utilization_pct.map(|_| animator.gpu_pct()));
         unsafe {
-            let x = OUTER_PAD_X;
-            self.draw_card_frame(x, y, w, h);
-
-            let inner_x = x + 10.0;
-            let inner_w = w - 20.0;
-
-            self.draw_text(
-                card_slot(card, FIELD_LABEL),
-                "GPU",
-                inner_x,
-                y + 6.5,
-                34.0,
-                18.0,
-                &self.styles.section_label.clone(),
-                &self.brushes.text_primary.clone(),
-                false,
-            )?;
-
-            // Temp + VRAM inline
+            self.draw_row_head(frame, "GPU", value.flatten())?;
             self.scratch_str.clear();
-            let meta_brush = if !initialized {
-                self.scratch_str.push_str("Sampling…");
-                self.brushes.text_muted.clone()
-            } else {
-                format_gpu_meta(&mut self.scratch_str, &snap.gpu);
-                self.brushes.text_secondary.clone()
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_META),
-                inner_x + 34.0,
-                y + 7.5,
-                172.0,
-                16.0,
-                &self.styles.inline_meta.clone(),
-                &meta_brush,
-                true,
-            )?;
-
-            let anim_pct = if initialized { animator.gpu_pct() } else { 0.0 };
-            self.scratch_str.clear();
-            let val_brush = if !initialized {
-                self.scratch_str.push_str("···");
-                self.brushes.text_muted.clone()
-            } else {
-                match snap.gpu.utilization_pct {
-                    Some(_) => {
-                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                        self.brushes.text_primary.clone()
-                    }
-                    None => {
-                        self.scratch_str.push_str(NO_VALUE);
-                        self.brushes.text_muted.clone()
-                    }
-                }
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_VALUE),
-                inner_x + inner_w - 64.0,
-                y + 5.0,
-                64.0,
-                20.0,
-                &self.styles.value_right.clone(),
-                &val_brush,
-                true,
-            )?;
-
-            let accent = Accent::for_load(Accent::Gpu, anim_pct);
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
-
-            if expand > 0.25 {
-                let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
-                let label = if initialized {
-                    snap.gpu.name.as_deref().unwrap_or("Graphics Adapter")
-                } else {
-                    "Initializing sensors…"
-                };
-                self.draw_expanded_details(
-                    card,
-                    inner_x,
-                    y + 36.0,
-                    inner_w,
-                    initialized,
-                    label,
-                    snap.gpu.clock_mhz,
-                    snap.gpu.power_watts,
-                    &state.gpu_history,
-                    accent,
-                    alpha,
-                )?;
+            if state.initialized {
+                format_gpu_meta(&mut self.scratch_str, gpu);
             }
-
-            Ok(())
-        }
-    }
-
-    unsafe fn draw_ram_section(
-        &mut self,
-        state: &MonitorState,
-        animator: &UiAnimator,
-        layout: CardLayout,
-    ) -> Result<()> {
-        let CardLayout { y, w, h, expand } = layout;
-        let snap = &state.snapshot;
-        let initialized = state.initialized;
-        let card = CARD_RAM;
-        unsafe {
-            let x = OUTER_PAD_X;
-            self.draw_card_frame(x, y, w, h);
-
-            let inner_x = x + 10.0;
-            let inner_w = w - 20.0;
-
-            self.draw_text(
-                card_slot(card, FIELD_LABEL),
-                "RAM",
-                inner_x,
-                y + 6.5,
-                34.0,
-                18.0,
-                &self.styles.section_label.clone(),
-                &self.brushes.text_primary.clone(),
-                false,
-            )?;
-
-            self.scratch_str.clear();
-            let meta_brush = if !initialized {
-                self.scratch_str.push_str("Sampling…");
-                self.brushes.text_muted.clone()
-            } else {
-                match (snap.memory.used_gb(), snap.memory.total_gb()) {
-                    (Some(u), Some(tot)) => {
-                        let _ = write!(self.scratch_str, "{:.1} / {:.0} GB", u, tot);
-                        self.brushes.text_secondary.clone()
-                    }
-                    _ => self.brushes.text_muted.clone(),
-                }
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_META),
-                inner_x + 36.0,
-                y + 7.5,
-                156.0,
-                16.0,
-                &self.styles.inline_meta.clone(),
-                &meta_brush,
-                true,
-            )?;
-
-            let anim_pct = if initialized { animator.ram_pct() } else { 0.0 };
-            self.scratch_str.clear();
-            let val_brush = if !initialized {
-                self.scratch_str.push_str("···");
-                self.brushes.text_muted.clone()
-            } else {
-                match snap.memory.utilization_pct {
-                    Some(_) => {
-                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                        self.brushes.text_primary.clone()
-                    }
-                    None => {
-                        self.scratch_str.push_str(NO_VALUE);
-                        self.brushes.text_muted.clone()
-                    }
-                }
-            };
-            self.draw_scratch_text(
-                card_slot(card, FIELD_VALUE),
-                inner_x + inner_w - 64.0,
-                y + 5.0,
-                64.0,
-                20.0,
-                &self.styles.value_right.clone(),
-                &val_brush,
-                true,
-            )?;
-
-            let accent = Accent::for_load(Accent::Ram, anim_pct);
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
-
-            if expand > 0.25 {
-                let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
-                let mut detail_color = Palette::TEXT_MUTED;
-                detail_color.a *= alpha;
-                let detail_brush = self.brushes.scratch.clone();
-                detail_brush.SetColor(&detail_color);
-
-                let left_label = if initialized {
-                    "Physical Memory"
-                } else {
-                    "Initializing sensors…"
-                };
-                self.draw_text(
-                    card_slot(card, FIELD_DETAIL_LEFT),
-                    left_label,
-                    inner_x,
-                    y + 36.0,
-                    140.0,
-                    15.0,
-                    &self.styles.detail_left.clone(),
-                    &detail_brush,
-                    false,
-                )?;
-
+            self.draw_row_meta(frame)?;
+            self.draw_trace(frame, &state.gpu_history, value.flatten())?;
+            if frame.detail_alpha() > 0.0 {
+                let name = gpu.name.as_deref().unwrap_or("");
+                self.draw_detail(frame, FIELD_DETAIL_LEFT, name)?;
                 self.scratch_str.clear();
-                if !initialized {
-                    self.scratch_str.push_str("···");
-                } else if let (Some(u), Some(tot)) = (snap.memory.used_gb(), snap.memory.total_gb())
-                {
-                    let free = (tot - u).max(0.0);
-                    let _ = write!(self.scratch_str, "{:.1} GB free", free);
-                }
-                self.draw_scratch_text(
-                    card_slot(card, FIELD_DETAIL_RIGHT),
-                    inner_x + inner_w - 110.0,
-                    y + 36.0,
-                    110.0,
-                    15.0,
-                    &self.styles.detail_right.clone(),
-                    &detail_brush,
-                    true,
-                )?;
-
-                self.draw_sparkline(
-                    card,
-                    inner_x,
-                    y + 53.0,
-                    inner_w,
-                    &state.ram_history,
-                    accent,
-                    alpha,
-                )?;
+                format_clock_power(&mut self.scratch_str, gpu.clock_mhz, gpu.power_watts);
+                self.draw_scratch_detail(frame, FIELD_DETAIL_RIGHT)?;
             }
-
-            Ok(())
         }
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_expanded_details(
+    unsafe fn draw_ram_row(
         &mut self,
-        card: usize,
-        x: f32,
-        y: f32,
-        w: f32,
-        initialized: bool,
-        chip_name: &str,
-        clock_mhz: Option<u32>,
-        power_watts: Option<f32>,
-        history: &RingHistory<SPARKLINE_CAPACITY>,
-        accent: Accent,
-        alpha: f32,
+        state: &MonitorState,
+        animator: &UiAnimator,
+        frame: RowFrame,
     ) -> Result<()> {
+        let mem = &state.snapshot.memory;
+        let value = state
+            .initialized
+            .then(|| mem.utilization_pct.map(|_| animator.ram_pct()));
         unsafe {
-            let mut left_color = Palette::TEXT_MUTED;
-            left_color.a *= alpha;
-            let scratch_brush = self.brushes.scratch.clone();
-            scratch_brush.SetColor(&left_color);
+            self.draw_row_head(frame, "RAM", value.flatten())?;
+            self.scratch_str.clear();
+            if state.initialized {
+                format_ram_meta(&mut self.scratch_str, mem);
+            }
+            self.draw_row_meta(frame)?;
+            self.draw_trace(frame, &state.ram_history, value.flatten())?;
+            if frame.detail_alpha() > 0.0 {
+                self.scratch_str.clear();
+                if let (Some(used), Some(total)) = (mem.used_gb(), mem.total_gb()) {
+                    let _ = write!(self.scratch_str, "{:.1} GB free", (total - used).max(0.0));
+                }
+                self.draw_scratch_detail(frame, FIELD_DETAIL_LEFT)?;
+            }
+        }
+        Ok(())
+    }
 
+    /// Row label at left and the numeral at right ("28%", or a faint dash with no data).
+    unsafe fn draw_row_head(
+        &mut self,
+        frame: RowFrame,
+        label: &str,
+        pct: Option<f32>,
+    ) -> Result<()> {
+        let RowFrame { row, y, .. } = frame;
+        let w = RowFrame::width();
+        unsafe {
             self.draw_text(
-                card_slot(card, FIELD_DETAIL_LEFT),
-                chip_name,
-                x,
+                row_slot(row, FIELD_LABEL),
+                label,
+                PAD_X,
                 y,
-                148.0,
-                15.0,
-                &self.styles.detail_left.clone(),
-                &scratch_brush,
+                60.0,
+                18.0,
+                &self.styles.label.clone(),
+                &self.brushes.mist.clone(),
                 false,
             )?;
 
-            let mut right_color = Palette::TEXT_SECONDARY;
-            right_color.a *= alpha;
-            scratch_brush.SetColor(&right_color);
-
             self.scratch_str.clear();
-            if !initialized {
-                self.scratch_str.push_str("···");
-            } else {
-                format_clock_power(&mut self.scratch_str, clock_mhz, power_watts);
-            }
+            let brush = match pct {
+                Some(p) => {
+                    let _ = write!(self.scratch_str, "{:.0}%", p);
+                    self.brushes.ink.clone()
+                }
+                None => {
+                    self.scratch_str.push_str(NO_VALUE);
+                    self.brushes.faint.clone()
+                }
+            };
             self.draw_scratch_text(
-                card_slot(card, FIELD_DETAIL_RIGHT),
-                x + w - 116.0,
-                y,
-                116.0,
-                15.0,
-                &self.styles.detail_right.clone(),
-                &scratch_brush,
+                row_slot(row, FIELD_VALUE),
+                PAD_X + w - 140.0,
+                y - 6.0,
+                140.0,
+                36.0,
+                &self.styles.value.clone(),
+                &brush,
                 true,
-            )?;
-
-            self.draw_sparkline(card, x, y + 17.0, w, history, accent, alpha)?;
-            Ok(())
+            )
         }
     }
 
-    /// Draws a sparkline at (`x`, `y`). Geometry lives in local space and is cached per
-    /// card, so moving (expand animation) or fading never rebuilds it; only new samples do.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_sparkline(
-        &mut self,
-        card: usize,
-        x: f32,
-        y: f32,
-        w: f32,
-        history: &RingHistory<SPARKLINE_CAPACITY>,
-        accent: Accent,
-        alpha: f32,
-    ) -> Result<()> {
-        let h = SPARK_HEIGHT;
+    /// Meta line under the label, from `scratch_str`.
+    unsafe fn draw_row_meta(&mut self, frame: RowFrame) -> Result<()> {
         unsafe {
+            self.draw_scratch_text(
+                row_slot(frame.row, FIELD_META),
+                PAD_X,
+                frame.y + 17.0,
+                190.0,
+                16.0,
+                &self.styles.meta.clone(),
+                &self.brushes.faint.clone(),
+                true,
+            )
+        }
+    }
+
+    unsafe fn draw_detail(&mut self, frame: RowFrame, field: usize, text: &str) -> Result<()> {
+        self.scratch_str.clear();
+        self.scratch_str.push_str(text);
+        unsafe { self.draw_scratch_detail(frame, field) }
+    }
+
+    /// Expanded-only details line below the trace, faded in with the expand animation.
+    unsafe fn draw_scratch_detail(&mut self, frame: RowFrame, field: usize) -> Result<()> {
+        let w = RowFrame::width();
+        let y = frame.y + ROW_HEIGHT + 1.0;
+        let mut color = Palette::FAINT;
+        color.a *= frame.detail_alpha();
+        unsafe {
+            self.brushes.scratch.SetColor(&color);
+            let brush = self.brushes.scratch.clone();
+            if field == FIELD_DETAIL_LEFT {
+                let format = self.styles.detail_left.clone();
+                self.draw_scratch_text(
+                    row_slot(frame.row, field),
+                    PAD_X,
+                    y,
+                    w * 0.62,
+                    15.0,
+                    &format,
+                    &brush,
+                    false,
+                )
+            } else {
+                let format = self.styles.detail_right.clone();
+                self.draw_scratch_text(
+                    row_slot(frame.row, field),
+                    PAD_X + w - 130.0,
+                    y,
+                    130.0,
+                    15.0,
+                    &format,
+                    &brush,
+                    true,
+                )
+            }
+        }
+    }
+
+    /// The row's trace: recent history as a smoothed line over a soft fill, colored by
+    /// current load, on a faint floor line. Geometry lives in local space and is cached
+    /// per row, so moving (expand animation) or recoloring never rebuilds it; only new
+    /// samples do.
+    unsafe fn draw_trace(
+        &mut self,
+        frame: RowFrame,
+        history: &RingHistory<SPARKLINE_CAPACITY>,
+        pct: Option<f32>,
+    ) -> Result<()> {
+        let w = RowFrame::width();
+        let h = TRACE_HEIGHT;
+        let x = PAD_X;
+        let y = frame.y + ROW_HEIGHT - h - 1.0;
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 { x, y: y + h - 0.5 },
+                Vector2 {
+                    x: x + w,
+                    y: y + h - 0.5,
+                },
+                &self.brushes.baseline,
+                1.0,
+                None,
+            );
+
             let count = history.write_ordered(&mut self.spark_buf);
             if count < 2 {
-                let mut base_color = Palette::TRACK_BG;
-                base_color.a *= alpha;
-                self.brushes.scratch.SetColor(&base_color);
-                self.d2d_ctx.DrawLine(
-                    Vector2 { x, y: y + h - 1.0 },
-                    Vector2 {
-                        x: x + w,
-                        y: y + h - 1.0,
-                    },
-                    &self.brushes.scratch,
-                    1.0,
-                    Some(&self.round_stroke),
-                );
                 return Ok(());
             }
 
             let samples = &self.spark_buf[..count];
-            let cache = &mut self.spark_cache[card];
+            let cache = &mut self.spark_cache[frame.row];
             if !cache.matches(samples, w) {
-                let (line, fill) = build_sparkline_geometry(&self.d2d_factory, samples, w, h)?;
+                let (line, fill) = build_trace_geometry(&self.d2d_factory, samples, w, h)?;
                 cache.data[..count].copy_from_slice(samples);
                 cache.count = count;
                 cache.width = w;
@@ -1092,22 +733,20 @@ impl D2DRenderer {
                     self.stats.sparklines_built += 1;
                 }
             }
-            let cache = &self.spark_cache[card];
+            let cache = &self.spark_cache[frame.row];
             let (Some(line), Some(fill)) = (cache.line.as_ref(), cache.fill.as_ref()) else {
                 return Ok(());
             };
 
-            let fill_brush = self.brushes.fill(accent);
-            fill_brush.SetOpacity(alpha);
-
-            let mut stroke_color = accent.color();
-            stroke_color.a *= 0.85 * alpha;
-            self.brushes.scratch.SetColor(&stroke_color);
+            let mut stroke = load_color(pct.unwrap_or(0.0));
+            stroke.a = 0.92;
+            self.brushes.accent.SetColor(&stroke);
 
             self.d2d_ctx.SetTransform(&Matrix3x2::translation(x, y));
-            self.d2d_ctx.FillGeometry(fill, fill_brush, None);
             self.d2d_ctx
-                .DrawGeometry(line, &self.brushes.scratch, 1.35, Some(&self.round_stroke));
+                .FillGeometry(fill, &self.brushes.trace_fill, None);
+            self.d2d_ctx
+                .DrawGeometry(line, &self.brushes.accent, 1.4, Some(&self.round_stroke));
             self.d2d_ctx.SetTransform(&Matrix3x2::identity());
             Ok(())
         }
@@ -1133,6 +772,7 @@ impl D2DRenderer {
 
     /// Draws `scratch_str` in `slot`, rebuilding the slot's layout only if the text changed.
     /// A slot must always be drawn with the same format, box size and `tabular` flag.
+    /// Value slots get their trailing "%" set small.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_scratch_text(
         &mut self,
@@ -1150,6 +790,7 @@ impl D2DRenderer {
             if entry.layout.is_none() || entry.text != self.scratch_str {
                 self.scratch_utf16.clear();
                 self.scratch_utf16.extend(self.scratch_str.encode_utf16());
+                let len = self.scratch_utf16.len() as u32;
                 let layout = self.dwrite_factory.CreateTextLayout(
                     &self.scratch_utf16,
                     format,
@@ -1161,9 +802,17 @@ impl D2DRenderer {
                         &self.styles.tabular,
                         DWRITE_TEXT_RANGE {
                             startPosition: 0,
-                            length: self.scratch_utf16.len() as u32,
+                            length: len,
                         },
                     )?;
+                }
+                if slot % FIELDS_PER_ROW == FIELD_VALUE && self.scratch_str.ends_with('%') {
+                    let suffix = DWRITE_TEXT_RANGE {
+                        startPosition: len - 1,
+                        length: 1,
+                    };
+                    layout.SetFontSize(VALUE_SUFFIX_SIZE, suffix)?;
+                    layout.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, suffix)?;
                 }
                 entry.text.clear();
                 entry.text.push_str(&self.scratch_str);
@@ -1187,9 +836,9 @@ impl D2DRenderer {
     }
 }
 
-/// Builds the smoothed stroke and closed area-fill geometries for a sparkline in local
+/// Builds the smoothed stroke and closed area-fill geometries for a trace in local
 /// space: origin at the top-left of a `w` x `h` box, newest sample at the right edge.
-unsafe fn build_sparkline_geometry(
+unsafe fn build_trace_geometry(
     factory: &ID2D1Factory1,
     samples: &[f32],
     w: f32,
@@ -1261,17 +910,13 @@ unsafe fn build_sparkline_geometry(
     }
 }
 
-/// Vertical area-fill gradient for one accent: 20% accent at the top fading to clear,
-/// spanning (0,0)-(0,SPARK_HEIGHT) in the sparkline's local space. Fade-in is applied
-/// per draw with `SetOpacity`, so the brush never needs rebuilding.
-unsafe fn create_spark_fill(
-    ctx: &ID2D1DeviceContext,
-    accent: Accent,
-) -> Result<ID2D1LinearGradientBrush> {
+/// Neutral area fill under every trace: soft white at the top fading to clear at the
+/// floor, in local space (0,0)-(0,TRACE_HEIGHT). Built once; the trace's stroke carries
+/// the load color.
+unsafe fn create_trace_fill(ctx: &ID2D1DeviceContext) -> Result<ID2D1LinearGradientBrush> {
     unsafe {
-        let mut top = accent.color();
-        top.a = 0.20;
-        let mut bottom = accent.color();
+        let top = Palette::TRACE_FILL_TOP;
+        let mut bottom = top;
         bottom.a = 0.0;
         let stops = [
             D2D1_GRADIENT_STOP {
@@ -1293,7 +938,7 @@ unsafe fn create_spark_fill(
             startPoint: Vector2 { x: 0.0, y: 0.0 },
             endPoint: Vector2 {
                 x: 0.0,
-                y: SPARK_HEIGHT,
+                y: TRACE_HEIGHT,
             },
         };
         ctx.CreateLinearGradientBrush(&props, None, &stop_coll)
@@ -1378,98 +1023,83 @@ unsafe fn bind_backbuffer(
 unsafe fn create_brushes(ctx: &ID2D1DeviceContext) -> Result<Brushes> {
     unsafe {
         Ok(Brushes {
-            backdrop_acrylic: ctx.CreateSolidColorBrush(&Palette::BACKDROP_ACRYLIC, None)?,
-            backdrop_fallback: ctx.CreateSolidColorBrush(&Palette::BACKDROP_FALLBACK, None)?,
+            plate_acrylic: ctx.CreateSolidColorBrush(&Palette::PLATE_ACRYLIC, None)?,
+            plate_fallback: ctx.CreateSolidColorBrush(&Palette::PLATE_FALLBACK, None)?,
             outer_border: ctx.CreateSolidColorBrush(&Palette::OUTER_BORDER, None)?,
-            card_bg: ctx.CreateSolidColorBrush(&Palette::CARD_BG, None)?,
-            card_border: ctx.CreateSolidColorBrush(&Palette::CARD_BORDER, None)?,
             hover_pill: ctx.CreateSolidColorBrush(&Palette::HOVER_PILL, None)?,
-            text_primary: ctx.CreateSolidColorBrush(&Palette::TEXT_PRIMARY, None)?,
-            text_secondary: ctx.CreateSolidColorBrush(&Palette::TEXT_SECONDARY, None)?,
-            text_muted: ctx.CreateSolidColorBrush(&Palette::TEXT_MUTED, None)?,
-            track_bg: ctx.CreateSolidColorBrush(&Palette::TRACK_BG, None)?,
-            cpu_accent: ctx.CreateSolidColorBrush(&Palette::CPU_ACCENT, None)?,
-            gpu_accent: ctx.CreateSolidColorBrush(&Palette::GPU_ACCENT, None)?,
-            ram_accent: ctx.CreateSolidColorBrush(&Palette::RAM_ACCENT, None)?,
-            warn_accent: ctx.CreateSolidColorBrush(&Palette::WARN_ACCENT, None)?,
-            live_dot: ctx.CreateSolidColorBrush(&Palette::LIVE_DOT, None)?,
-            scratch: ctx.CreateSolidColorBrush(&Palette::TEXT_PRIMARY, None)?,
-            cpu_fill: create_spark_fill(ctx, Accent::Cpu)?,
-            gpu_fill: create_spark_fill(ctx, Accent::Gpu)?,
-            ram_fill: create_spark_fill(ctx, Accent::Ram)?,
-            warn_fill: create_spark_fill(ctx, Accent::Warn)?,
+            ink: ctx.CreateSolidColorBrush(&Palette::INK, None)?,
+            mist: ctx.CreateSolidColorBrush(&Palette::MIST, None)?,
+            faint: ctx.CreateSolidColorBrush(&Palette::FAINT, None)?,
+            baseline: ctx.CreateSolidColorBrush(&Palette::BASELINE, None)?,
+            accent: ctx.CreateSolidColorBrush(&Palette::CALM, None)?,
+            scratch: ctx.CreateSolidColorBrush(&Palette::FAINT, None)?,
+            trace_fill: create_trace_fill(ctx)?,
         })
+    }
+}
+
+/// Text format in `family`, falling back to Segoe UI where Segoe UI Variable is missing.
+unsafe fn make_format(
+    dwrite: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let create = |name: &str| {
+            dwrite.CreateTextFormat(
+                &HSTRING::from(name),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )
+        };
+        let fmt = create(family).or_else(|_| create(theme::FONT_FALLBACK))?;
+        fmt.SetTextAlignment(align)?;
+        fmt.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(fmt)
     }
 }
 
 unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
     unsafe {
-        let make_fmt = |size: f32,
-                        weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
-                        align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT|
-         -> Result<IDWriteTextFormat> {
-            let primary: Vec<u16> = theme::FONT_PRIMARY
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let fmt = dwrite
-                .CreateTextFormat(
-                    windows::core::PCWSTR(primary.as_ptr()),
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )
-                .or_else(|_| {
-                    let fb: Vec<u16> = theme::FONT_FALLBACK
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    dwrite.CreateTextFormat(
-                        windows::core::PCWSTR(fb.as_ptr()),
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        w!("en-us"),
-                    )
-                })?;
-            fmt.SetTextAlignment(align)?;
-            fmt.SetWordWrapping(
-                windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_NO_WRAP,
-            )?;
-            Ok(fmt)
-        };
-
-        let header = make_fmt(
-            10.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        )?;
-        let section_label = make_fmt(
+        let text = theme::FONT_TEXT;
+        let display = theme::FONT_DISPLAY;
+        let label = make_format(
+            dwrite,
+            text,
             12.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let inline_meta = make_fmt(
+        let meta = make_format(
+            dwrite,
+            text,
             11.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let value_right = make_fmt(
-            14.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        let value = make_format(
+            dwrite,
+            display,
+            27.0,
+            DWRITE_FONT_WEIGHT_LIGHT,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
-        let detail_left = make_fmt(
+        let detail_left = make_format(
+            dwrite,
+            text,
             10.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
-        let detail_right = make_fmt(
+        let detail_right = make_format(
+            dwrite,
+            text,
             10.5,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -1482,10 +1112,9 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
         })?;
 
         Ok(TextStyles {
-            header,
-            section_label,
-            inline_meta,
-            value_right,
+            label,
+            meta,
+            value,
             detail_left,
             detail_right,
             tabular,
@@ -1602,7 +1231,7 @@ mod tests {
             r.render(&state, &anim, false, false, 292.0)
                 .expect("first frame");
             assert!(r.stats.text_layouts_built > 0);
-            assert_eq!(r.stats.sparklines_built, 3, "one sparkline per card");
+            assert_eq!(r.stats.sparklines_built, 3, "one trace per row");
 
             let before = r.stats;
             for _ in 0..5 {
@@ -1659,10 +1288,8 @@ mod tests {
             r.render(&state, &anim, false, false, 292.0)
                 .expect("first frame");
 
-            let header_layout = r.text_cache[SLOT_HEADER].layout.clone();
-            let cpu_label_layout = r.text_cache[card_slot(CARD_CPU, FIELD_LABEL)]
-                .layout
-                .clone();
+            let gpu_label_layout = r.text_cache[row_slot(ROW_GPU, FIELD_LABEL)].layout.clone();
+            let cpu_label_layout = r.text_cache[row_slot(ROW_CPU, FIELD_LABEL)].layout.clone();
             let sparks_before = r.stats.sparklines_built;
 
             push_sample(&mut state, 30.0); // Same value: displayed text stays the same.
@@ -1670,9 +1297,12 @@ mod tests {
                 .expect("second frame");
 
             assert_eq!(r.stats.sparklines_built, sparks_before + 3);
-            assert_eq!(r.text_cache[SLOT_HEADER].layout, header_layout);
             assert_eq!(
-                r.text_cache[card_slot(CARD_CPU, FIELD_LABEL)].layout,
+                r.text_cache[row_slot(ROW_GPU, FIELD_LABEL)].layout,
+                gpu_label_layout
+            );
+            assert_eq!(
+                r.text_cache[row_slot(ROW_CPU, FIELD_LABEL)].layout,
                 cpu_label_layout
             );
 
@@ -1695,7 +1325,7 @@ mod tests {
         };
         out.clear();
         format_gpu_meta(&mut out, &gpu);
-        assert_eq!(out, "61°C  ·  5.0 / 8 GB");
+        assert_eq!(out, "61°C\u{2002}\u{2002}5.0 / 8 GB");
 
         let total_only = GpuMetrics {
             vram_total_mb: Some(8 * 1024),
@@ -1713,7 +1343,7 @@ mod tests {
         assert_eq!(out, "");
 
         format_clock_power(&mut out, Some(3985), Some(48.8));
-        assert_eq!(out, "3.98 GHz  ·  49 W");
+        assert_eq!(out, "3.98 GHz\u{2002}\u{2002}49 W");
 
         out.clear();
         format_clock_power(&mut out, None, Some(18.2));
@@ -1743,11 +1373,49 @@ mod tests {
                     cached.text
                 );
             }
-            let cpu_value = &r.text_cache[card_slot(CARD_CPU, FIELD_VALUE)].text;
+            let cpu_value = &r.text_cache[row_slot(ROW_CPU, FIELD_VALUE)].text;
             assert_eq!(cpu_value, NO_VALUE, "missing headline value shows a dash");
 
             drop(r);
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn cpu_meta_shows_clock_and_power_and_temperature_when_present() {
+        let mut out = String::new();
+        format_cpu_meta(&mut out, &CpuMetrics::default());
+        assert_eq!(out, "");
+
+        let cpu = CpuMetrics {
+            clock_mhz: Some(4022),
+            power_watts: Some(51.2),
+            ..Default::default()
+        };
+        format_cpu_meta(&mut out, &cpu);
+        assert_eq!(out, "4.02 GHz\u{2002}\u{2002}51 W");
+
+        out.clear();
+        let with_temp = CpuMetrics {
+            temperature_c: Some(64.0),
+            ..cpu
+        };
+        format_cpu_meta(&mut out, &with_temp);
+        assert_eq!(out, "64°C\u{2002}\u{2002}4.02 GHz\u{2002}\u{2002}51 W");
+    }
+
+    #[test]
+    fn nothing_on_the_widget_uses_middle_dot_separators() {
+        let mut out = String::new();
+        format_clock_power(&mut out, Some(4022), Some(51.0));
+        format_gpu_meta(
+            &mut out,
+            &GpuMetrics {
+                temperature_c: Some(40.0),
+                vram_total_mb: Some(8192),
+                ..Default::default()
+            },
+        );
+        assert!(!out.contains('·'), "{out}");
     }
 }

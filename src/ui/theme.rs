@@ -1,28 +1,40 @@
-//! Visual design tokens: restrained dark glass palette, typography, and layout geometry.
+//! Visual design tokens: "pulse lines" on dark glass.
+//!
+//! Three open rows (no cards) on one acrylic plate. Each row is a quiet label, a large
+//! light numeral, and a live trace of its recent history. Color is information, not
+//! decoration: a trace is calm teal at low load and warms through amber to coral as
+//! load rises, the same scale for every metric.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-pub const WIDGET_WIDTH: f32 = 304.0;
-pub const COMPACT_HEIGHT: f32 = 168.0;
-pub const EXPANDED_HEIGHT: f32 = 292.0;
-
-pub const OUTER_PAD_X: f32 = 12.0;
-pub const OUTER_PAD_TOP: f32 = 10.0;
-pub const SECTION_TOP_Y: f32 = 36.0;
-pub const SECTION_GAP: f32 = 5.0;
-
-pub const COMPACT_CARD_HEIGHT: f32 = 38.0;
-pub const EXPANDED_CARD_HEIGHT: f32 = 78.0;
-pub const CARD_RADIUS: f32 = 7.0;
+pub const WIDGET_WIDTH: f32 = 300.0;
+pub const PAD_X: f32 = 16.0;
 pub const WINDOW_CORNER_RADIUS: f32 = 8.0;
 
-pub const TOGGLE_RECT_RIGHT_INSET: f32 = 10.0;
-pub const TOGGLE_WIDTH: f32 = 26.0;
-pub const TOGGLE_HEIGHT: f32 = 20.0;
+/// Slim top strip holding the status dot and the expand chevron.
+pub const HEADER_HEIGHT: f32 = 20.0;
+/// One metric row in compact view: label, numeral, meta line and trace.
+pub const ROW_HEIGHT: f32 = 50.0;
+/// Extra height per row in expanded view, for the details line.
+pub const ROW_DETAIL_HEIGHT: f32 = 18.0;
+pub const ROW_GAP: f32 = 8.0;
+pub const BOTTOM_PAD: f32 = 10.0;
+/// Height of a row's trace band, at the bottom of the row.
+pub const TRACE_HEIGHT: f32 = 16.0;
 
-pub const HIGH_LOAD_THRESHOLD: f32 = 85.0;
+pub const COMPACT_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
+pub const EXPANDED_HEIGHT: f32 = COMPACT_HEIGHT + 3.0 * ROW_DETAIL_HEIGHT;
 
-pub const FONT_PRIMARY: &str = "Segoe UI Variable Text";
+pub const TOGGLE_RECT_RIGHT_INSET: f32 = 8.0;
+pub const TOGGLE_WIDTH: f32 = 24.0;
+pub const TOGGLE_HEIGHT: f32 = 18.0;
+pub const TOGGLE_TOP: f32 = 2.0;
+
+/// Body text: labels, meta and details.
+pub const FONT_TEXT: &str = "Segoe UI Variable Text";
+/// Numerals: the display optical size reads cleaner at large sizes and light weights.
+pub const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+/// Windows 10 and older Windows 11 builds without Segoe UI Variable.
 pub const FONT_FALLBACK: &str = "Segoe UI";
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -37,30 +49,60 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 pub struct Palette;
 
 impl Palette {
-    // Backdrop tint over Windows 11 Acrylic (and rich opaque-ish fallback when disabled)
-    pub const BACKDROP_ACRYLIC: D2D1_COLOR_F = rgba(16, 18, 24, 0.72);
-    pub const BACKDROP_FALLBACK: D2D1_COLOR_F = rgba(18, 20, 27, 0.94);
+    /// Smoke tint over Windows 11 Acrylic; denser fallback when transparency is off.
+    pub const PLATE_ACRYLIC: D2D1_COLOR_F = rgba(12, 14, 18, 0.62);
+    pub const PLATE_FALLBACK: D2D1_COLOR_F = rgba(16, 18, 23, 0.94);
+    pub const OUTER_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
+    pub const HOVER_PILL: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
 
-    // Subtle glass edges and card wells
-    pub const OUTER_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.11);
-    pub const CARD_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.035);
-    pub const CARD_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.055);
-    pub const HOVER_PILL: D2D1_COLOR_F = rgba(255, 255, 255, 0.09);
+    /// Numerals: the brightest thing on the plate.
+    pub const INK: D2D1_COLOR_F = rgba(241, 243, 245, 0.96);
+    /// Row labels.
+    pub const MIST: D2D1_COLOR_F = rgba(163, 172, 184, 0.92);
+    /// Meta and details lines, missing values.
+    pub const FAINT: D2D1_COLOR_F = rgba(112, 121, 134, 0.90);
+    /// Floor line under each trace, so an idle trace still has a ground.
+    pub const BASELINE: D2D1_COLOR_F = rgba(255, 255, 255, 0.07);
+    /// Top of the area under a trace; fades to clear at the baseline.
+    pub const TRACE_FILL_TOP: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
 
-    // Text hierarchy
-    pub const TEXT_PRIMARY: D2D1_COLOR_F = rgba(243, 244, 246, 0.96);
-    pub const TEXT_SECONDARY: D2D1_COLOR_F = rgba(156, 163, 175, 0.88);
-    pub const TEXT_MUTED: D2D1_COLOR_F = rgba(115, 123, 138, 0.80);
+    /// Load scale, shared by every metric.
+    pub const CALM: D2D1_COLOR_F = rgba(124, 207, 196, 1.0);
+    pub const WARM: D2D1_COLOR_F = rgba(240, 193, 119, 1.0);
+    pub const HOT: D2D1_COLOR_F = rgba(240, 138, 126, 1.0);
+}
 
-    // Progress tracks
-    pub const TRACK_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.085);
+/// Load (0-100 %) to trace color: calm up to 55 %, warming to amber by 78 %, coral by
+/// 95 %. Continuous, so an animated value never snaps between colors.
+pub fn load_color(pct: f32) -> D2D1_COLOR_F {
+    const STOPS: [(f32, D2D1_COLOR_F); 4] = [
+        (0.0, Palette::CALM),
+        (55.0, Palette::CALM),
+        (78.0, Palette::WARM),
+        (95.0, Palette::HOT),
+    ];
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    for pair in STOPS.windows(2) {
+        let ((p0, c0), (p1, c1)) = (pair[0], pair[1]);
+        if pct <= p1 {
+            let t = ((pct - p0) / (p1 - p0)).clamp(0.0, 1.0);
+            return lerp_color(c0, c1, t);
+        }
+    }
+    Palette::HOT
+}
 
-    // Restrained macOS-inspired accents
-    pub const CPU_ACCENT: D2D1_COLOR_F = rgba(96, 165, 250, 0.95);
-    pub const GPU_ACCENT: D2D1_COLOR_F = rgba(52, 211, 153, 0.95);
-    pub const RAM_ACCENT: D2D1_COLOR_F = rgba(167, 139, 250, 0.95);
-    pub const WARN_ACCENT: D2D1_COLOR_F = rgba(245, 158, 11, 0.95);
-    pub const LIVE_DOT: D2D1_COLOR_F = rgba(52, 211, 153, 0.90);
+fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,13 +121,46 @@ impl RectF {
 
 pub fn toggle_button_rect() -> RectF {
     let right = WIDGET_WIDTH - TOGGLE_RECT_RIGHT_INSET;
-    let left = right - TOGGLE_WIDTH;
-    let top = OUTER_PAD_TOP;
-    let bottom = top + TOGGLE_HEIGHT;
     RectF {
-        left,
-        top,
+        left: right - TOGGLE_WIDTH,
+        top: TOGGLE_TOP,
         right,
-        bottom,
+        bottom: TOGGLE_TOP + TOGGLE_HEIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> bool {
+        (a.r - b.r).abs() < 1e-4 && (a.g - b.g).abs() < 1e-4 && (a.b - b.b).abs() < 1e-4
+    }
+
+    #[test]
+    fn load_color_follows_calm_warm_hot_scale() {
+        assert!(same(load_color(0.0), Palette::CALM));
+        assert!(same(load_color(40.0), Palette::CALM));
+        assert!(same(load_color(78.0), Palette::WARM));
+        assert!(same(load_color(95.0), Palette::HOT));
+        assert!(same(load_color(100.0), Palette::HOT));
+        assert!(same(load_color(f32::NAN), Palette::CALM));
+    }
+
+    #[test]
+    fn load_color_is_continuous() {
+        let mut prev = load_color(0.0);
+        for i in 1..=1000 {
+            let c = load_color(i as f32 / 10.0);
+            let jump = (c.r - prev.r).abs() + (c.g - prev.g).abs() + (c.b - prev.b).abs();
+            assert!(jump < 0.02, "color jumps at {}%", i as f32 / 10.0);
+            prev = c;
+        }
+    }
+
+    #[test]
+    fn heights_fit_rows() {
+        assert_eq!(COMPACT_HEIGHT, 196.0);
+        assert_eq!(EXPANDED_HEIGHT, 250.0);
     }
 }
