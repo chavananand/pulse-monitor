@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
@@ -39,7 +39,10 @@ use crate::ui::renderer::D2DRenderer;
 use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, WIDGET_WIDTH};
 
 const TIMER_ANIM: usize = 2;
+const TIMER_RECOVER: usize = 3;
 const ANIM_FRAME_MS: u32 = 16;
+/// Retry interval for rebuilding the renderer while the GPU driver is still resetting.
+const RECOVER_RETRY_MS: u32 = 1000;
 const WM_APP_TELEMETRY: u32 = WM_APP + 1;
 
 const MENU_TOGGLE_VIEW: u32 = 1001;
@@ -55,8 +58,10 @@ struct WidgetApp {
     poller: Option<TelemetryPoller>,
     monitor: MonitorState,
     animator: UiAnimator,
-    renderer: D2DRenderer,
+    /// `None` after a device loss until a rebuild succeeds.
+    renderer: Option<D2DRenderer>,
     anim_timer_running: bool,
+    recover_timer_running: bool,
     dragging: bool,
     pending_toggle_click: bool,
     tracking_mouse_leave: bool,
@@ -107,7 +112,17 @@ impl WidgetApp {
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            let _ = self.renderer.resize(phys_w, phys_h, self.dpi);
+            self.resize_renderer(phys_w, phys_h);
+        }
+    }
+
+    /// Resizes the swap chain. Any failure (typically device removal) drops the
+    /// renderer so the next frame rebuilds it at the current size.
+    fn resize_renderer(&mut self, phys_w: u32, phys_h: u32) {
+        if let Some(renderer) = self.renderer.as_ref()
+            && renderer.resize(phys_w, phys_h, self.dpi).is_err()
+        {
+            self.renderer = None;
         }
     }
 
@@ -115,17 +130,80 @@ impl WidgetApp {
         self.poller.as_ref().is_some_and(TelemetryPoller::is_paused)
     }
 
+    /// Draws one frame, recovering from GPU device loss (driver update, TDR,
+    /// sleep/resume, RDP). On failure the renderer is rebuilt once immediately;
+    /// if that also fails, rebuilding is retried on a slow timer, never per frame.
     fn render(&mut self) {
+        if self.renderer.is_none() {
+            if self.recover_timer_running {
+                return; // Waiting for the retry timer.
+            }
+            if !self.try_rebuild_renderer() {
+                self.schedule_recovery();
+                return;
+            }
+        }
+
+        if self.draw_frame().is_ok() {
+            return;
+        }
+
+        if self.try_rebuild_renderer() && self.draw_frame().is_ok() {
+            return;
+        }
+        self.renderer = None;
+        self.schedule_recovery();
+    }
+
+    fn draw_frame(&mut self) -> Result<()> {
         self.sync_window_size_if_needed();
         let logical_h = self.logical_height();
         let paused = self.is_paused();
-        let _ = self.renderer.render(
+        let Some(renderer) = self.renderer.as_mut() else {
+            return Err(E_FAIL.into());
+        };
+        renderer.render(
             &self.monitor,
             &self.animator,
             self.acrylic_active,
             paused,
             logical_h,
-        );
+        )
+    }
+
+    /// Replaces the renderer with a fresh one bound to the same HWND.
+    fn try_rebuild_renderer(&mut self) -> bool {
+        // The old renderer must release its composition target before a new one can bind.
+        self.renderer = None;
+        let (phys_w, phys_h) = self.current_phys_size();
+        match D2DRenderer::new(self.hwnd, phys_w, phys_h, self.dpi) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                self.last_phys_w = phys_w;
+                self.last_phys_h = phys_h;
+                self.stop_recovery_timer();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn schedule_recovery(&mut self) {
+        if !self.recover_timer_running {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_RECOVER, RECOVER_RETRY_MS, None);
+            }
+            self.recover_timer_running = true;
+        }
+    }
+
+    fn stop_recovery_timer(&mut self) {
+        if self.recover_timer_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_RECOVER);
+            }
+            self.recover_timer_running = false;
+        }
     }
 
     fn ensure_anim_timer(&mut self) {
@@ -319,8 +397,9 @@ pub fn run(config: AppConfig) -> Result<()> {
             poller: Some(poller),
             monitor: MonitorState::default(),
             animator: UiAnimator::new(expanded),
-            renderer,
+            renderer: Some(renderer),
             anim_timer_running: false,
+            recover_timer_running: false,
             dragging: false,
             pending_toggle_click: false,
             tracking_mouse_leave: false,
@@ -405,6 +484,8 @@ unsafe extern "system" fn wnd_proc(
                     if !still_running {
                         app.stop_anim_timer();
                     }
+                } else if wparam.0 == TIMER_RECOVER && app.try_rebuild_renderer() {
+                    app.render();
                 }
                 LRESULT(0)
             }
@@ -527,7 +608,7 @@ unsafe extern "system" fn wnd_proc(
                     phys_h as i32,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                let _ = app.renderer.resize(phys_w, phys_h, app.dpi);
+                app.resize_renderer(phys_w, phys_h);
                 app.render();
                 LRESULT(0)
             }
@@ -540,6 +621,7 @@ unsafe extern "system" fn wnd_proc(
 
             WM_DESTROY => {
                 app.stop_anim_timer();
+                app.stop_recovery_timer();
                 if let Some(mut poller) = app.poller.take() {
                     poller.stop();
                 }

@@ -94,7 +94,7 @@ pub struct D2DRenderer {
     dwrite_factory: IDWriteFactory,
     swap_chain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
+    dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     round_stroke: ID2D1StrokeStyle,
     brushes: Brushes,
@@ -165,7 +165,7 @@ impl D2DRenderer {
                 dwrite_factory,
                 swap_chain,
                 dcomp_device,
-                _dcomp_target: dcomp_target,
+                dcomp_target,
                 _dcomp_visual: dcomp_visual,
                 round_stroke,
                 brushes,
@@ -1096,6 +1096,20 @@ impl D2DRenderer {
     }
 }
 
+impl Drop for D2DRenderer {
+    fn drop(&mut self) {
+        // Detach from the HWND before the COM objects are released, so a
+        // replacement renderer can bind a new composition target to the same
+        // window (an HWND accepts only one DirectComposition target at a time).
+        // Errors are ignored: after device loss these calls may fail harmlessly.
+        unsafe {
+            self.d2d_ctx.SetTarget(None);
+            let _ = self.dcomp_target.SetRoot(None);
+            let _ = self.dcomp_device.Commit();
+        }
+    }
+}
+
 unsafe fn create_d3d_device() -> Result<ID3D11Device> {
     unsafe {
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
@@ -1267,5 +1281,59 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             detail_right,
             tabular,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitoring::MonitorState;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    /// Device-lost recovery drops the renderer and builds a new one on the same HWND.
+    /// That only works if the old DirectComposition target is fully released first.
+    #[test]
+    fn renderer_can_be_rebuilt_on_same_hwnd_after_drop() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test window");
+
+            let first = D2DRenderer::new(hwnd, 64, 64, 96.0).expect("first renderer");
+            assert!(
+                D2DRenderer::new(hwnd, 64, 64, 96.0).is_err(),
+                "an HWND must reject a second composition target while the first is alive"
+            );
+            drop(first);
+
+            let mut second =
+                D2DRenderer::new(hwnd, 64, 64, 96.0).expect("rebuild after drop must succeed");
+            second
+                .render(
+                    &MonitorState::default(),
+                    &UiAnimator::new(false),
+                    false,
+                    false,
+                    64.0,
+                )
+                .expect("rebuilt renderer must draw");
+
+            drop(second);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
