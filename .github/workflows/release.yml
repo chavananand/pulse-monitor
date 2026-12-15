@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, Sign & Publish Windows Release
+    runs-on: windows-latest
+    env:
+      HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' && 'true' || 'false' }}
+      HAS_AZURE_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && 'true' || 'false' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage unsigned executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/pulse-monitor.exe dist/pulse-monitor.exe -Force
+
+      # Option 1: SignPath Foundation (Free for qualifying Open Source projects)
+      - name: Upload unsigned artifact for SignPath
+        if: env.HAS_SIGNPATH_TOKEN == 'true'
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-monitor-unsigned
+          path: dist/pulse-monitor.exe
+
+      - name: Sign executable with SignPath
+        if: env.HAS_SIGNPATH_TOKEN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Replace staged binary with SignPath output
+        if: env.HAS_SIGNPATH_TOKEN == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path dist-signed -Filter "*.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) { throw "Signed executable not found in dist-signed" }
+          Copy-Item $signed.FullName dist/pulse-monitor.exe -Force
+
+      # Option 2: Azure Artifact Signing (Trusted Signing)
+      - name: Azure Login
+        if: env.HAS_SIGNPATH_TOKEN != 'true' && env.HAS_AZURE_SIGNING == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign executable with Azure Artifact Signing
+        if: env.HAS_SIGNPATH_TOKEN != 'true' && env.HAS_AZURE_SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist
+          files-folder-filter: pulse-monitor.exe
+
+      - name: Verify Authenticode signature (when signed)
+        if: env.HAS_SIGNPATH_TOKEN == 'true' || env.HAS_AZURE_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool verify /pa /v dist/pulse-monitor.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Warn if releasing unsigned binary
+        if: env.HAS_SIGNPATH_TOKEN != 'true' && env.HAS_AZURE_SIGNING != 'true'
+        shell: pwsh
+        run: |
+          Write-Warning "No signing secrets configured (SIGNPATH_API_TOKEN or AZURE_CLIENT_ID). Publishing unsigned binary."
+
+      - name: Package zip and SHA-256 checksums
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/pulse-monitor.exe, README.md -DestinationPath dist/pulse-monitor-win64.zip -Force
+          $exeHash = (Get-FileHash dist/pulse-monitor.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash dist/pulse-monitor-win64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$exeHash  pulse-monitor.exe"
+            "$zipHash  pulse-monitor-win64.zip"
+          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload workflow release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-monitor-release
+          path: |
+            dist/pulse-monitor.exe
+            dist/pulse-monitor-win64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/SHA256SUMS.txt --title "Pulse Monitor $tag" --generate-notes
+          }
