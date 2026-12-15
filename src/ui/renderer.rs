@@ -205,8 +205,6 @@ struct SparkCache {
     count: usize,
     width: f32,
     height: f32,
-    /// Newest sample's point, for the "now" dot.
-    last: Vector2,
     line: Option<ID2D1PathGeometry>,
     fill: Option<ID2D1PathGeometry>,
 }
@@ -218,7 +216,6 @@ impl Default for SparkCache {
             count: 0,
             width: 0.0,
             height: 0.0,
-            last: Vector2 { x: 0.0, y: 0.0 },
             line: None,
             fill: None,
         }
@@ -926,7 +923,7 @@ impl D2DRenderer {
     }
 
     /// Recent history as a smoothed line on a faint floor, colored by current load, with
-    /// a glowing dot on the newest sample and (when `filled`) a load-tinted area beneath.
+    /// (when `filled`) a load-tinted area beneath.
     /// Geometry lives in local space and is cached per row, so moving or recoloring never
     /// rebuilds it; only new samples or a new size do.
     #[allow(clippy::too_many_arguments)]
@@ -961,12 +958,11 @@ impl D2DRenderer {
             let samples = &self.spark_buf[..count];
             let cache = &mut self.spark_cache[row];
             if !cache.matches(samples, w, h) {
-                let (line, fill, last) = build_trace_geometry(&self.d2d_factory, samples, w, h)?;
+                let (line, fill) = build_trace_geometry(&self.d2d_factory, samples, w, h)?;
                 cache.data[..count].copy_from_slice(samples);
                 cache.count = count;
                 cache.width = w;
                 cache.height = h;
-                cache.last = last;
                 cache.line = Some(line);
                 cache.fill = Some(fill);
                 #[cfg(test)]
@@ -978,7 +974,6 @@ impl D2DRenderer {
             let (Some(line), Some(fill)) = (cache.line.as_ref(), cache.fill.as_ref()) else {
                 return Ok(());
             };
-            let last = cache.last;
 
             let load = pct.unwrap_or(0.0);
             let mut color = self.colors.load_color(load);
@@ -993,28 +988,6 @@ impl D2DRenderer {
             self.d2d_ctx
                 .DrawGeometry(line, &self.brushes.accent, 1.4, Some(&self.round_stroke));
 
-            // "Now" dot: a soft halo under a solid core on the newest sample.
-            let (core, halo) = if filled { (2.2, 5.0) } else { (1.8, 4.0) };
-            color.a = 0.20;
-            self.brushes.accent.SetColor(&color);
-            self.d2d_ctx.FillEllipse(
-                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                    point: last,
-                    radiusX: halo,
-                    radiusY: halo,
-                },
-                &self.brushes.accent,
-            );
-            color.a = 1.0;
-            self.brushes.accent.SetColor(&color);
-            self.d2d_ctx.FillEllipse(
-                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                    point: last,
-                    radiusX: core,
-                    radiusY: core,
-                },
-                &self.brushes.accent,
-            );
             self.d2d_ctx.SetTransform(&Matrix3x2::identity());
             Ok(())
         }
@@ -1112,14 +1085,13 @@ impl D2DRenderer {
 }
 
 /// Builds the smoothed stroke and closed area-fill geometries for a trace in local
-/// space (origin at the top-left of a `w` x `h` box, newest sample at the right edge),
-/// and returns the newest sample's point.
+/// space: origin at the top-left of a `w` x `h` box, newest sample at the right edge.
 unsafe fn build_trace_geometry(
     factory: &ID2D1Factory1,
     samples: &[f32],
     w: f32,
     h: f32,
-) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry, Vector2)> {
+) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
     unsafe {
         let count = samples.len();
         let step_x = w / (SPARKLINE_CAPACITY - 1) as f32;
@@ -1182,7 +1154,7 @@ unsafe fn build_trace_geometry(
         fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         line_sink.Close()?;
         fill_sink.Close()?;
-        Ok((line_geo.into(), fill_geo.into(), last))
+        Ok((line_geo.into(), fill_geo.into()))
     }
 }
 
