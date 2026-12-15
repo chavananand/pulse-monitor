@@ -36,3 +36,11 @@ cargo test
 ```
 
 See [docs/architecture.md](docs/architecture.md) for detailed Stage 1 design decisions.
+
+## Privacy
+
+Pulse Monitor runs locally on your PC with no accounts, no analytics, and no telemetry.
+
+- Hardware metrics (CPU, GPU, RAM) are read locally and never leave your device.
+- Weather is optional and disabled by default. When enabled for a city you choose, only that city's coordinates are sent to [Open-Meteo](https://open-meteo.com) every 30 minutes to fetch current conditions.
+- Preferences are stored locally in `%LOCALAPPDATA%\pulse-monitor\config.toml`.
