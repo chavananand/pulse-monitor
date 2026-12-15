@@ -30,3 +30,12 @@ src/
 3. **Bounded animations:** Visual easing runs on a short timer (~250–300 ms) only after a metric update or interaction, then stops completely.
 4. **Zero-allocation hot path:** Reused handles (PDH query, NVML handle, D2D brushes) and fixed-capacity ring buffers prevent heap churn.
 5. **Graceful degradation:** Missing sensors are represented as `Option<T>` and rendered as `N/A`.
+
+## 3. Stage 4 Measured Baseline (Pre-Stage 6 Optimization)
+
+Measured on Windows 11 (Intel Core i5-12400F, NVIDIA RTX 3060 Ti 8GB, 16 GB RAM, 120 DPI) running `target\release\pulse-monitor.exe` over a 15-minute live soak at the default `1500 ms` polling interval:
+
+- **Memory baseline:** **~77 MB initial working set** (`77.06 MB` at `t = 0`, stabilizing near `~84–85 MB` warm before OS working-set trimming to `54.43 MB` at `t = 15 min`; private bytes stabilized flat at `86.60 MB` from minute 7 through minute 15). This baseline reflects D3D11/DXGI/NVIDIA UMD, DirectWrite, NVML, and PDH DLL mappings and will be profiled in Stage 6.
+- **Idle CPU:** `0.318%` average system CPU over a 10-minute idle stretch (`22.92 s` across 12 logical cores over `600 s`).
+- **UI responsiveness:** `0.06–0.27 ms` `WM_NULL` ping latency (`0.19 ms` during CPU load).
+- **Handles / Threads / Exit:** `469 -> 496` handles, `33 -> 26` threads, clean `ExitCode: 0` on `WM_CLOSE` with process/poller fully terminated.
