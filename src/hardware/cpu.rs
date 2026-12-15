@@ -4,6 +4,8 @@
 //! - Active boost clock via reused PDH `\Processor Information(_Total)\% Processor Performance`
 //! - Optional temperature/power hook (returns `None` in pure driverless user-mode)
 
+use std::sync::Arc;
+
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
@@ -157,7 +159,7 @@ impl Drop for PdhPerformanceCounter {
 }
 
 pub struct CpuCollector {
-    name: Option<String>,
+    name: Option<Arc<str>>,
     base_mhz: Option<u32>,
     prev_times: Option<CpuTimesSnapshot>,
     pdh_perf: Option<PdhPerformanceCounter>,
@@ -176,7 +178,7 @@ impl CpuCollector {
         let pdh_perf = PdhPerformanceCounter::open();
 
         Self {
-            name,
+            name: name.map(Arc::from),
             base_mhz,
             prev_times,
             pdh_perf,

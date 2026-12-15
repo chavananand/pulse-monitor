@@ -3,6 +3,8 @@
 //! Enumerates DXGI hardware adapters to expose adapter name and dedicated VRAM total
 //! without fake sensor values when vendor-specific telemetry (ADLX) is not yet enabled.
 
+use std::sync::Arc;
+
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
@@ -14,7 +16,7 @@ const VENDOR_AMD: u32 = 0x1002;
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
 pub struct AmdOrDxgiGpuProvider {
-    name: Option<String>,
+    name: Option<Arc<str>>,
     vram_total_mb: Option<u64>,
 }
 
@@ -28,7 +30,7 @@ impl AmdOrDxgiGpuProvider {
             .or_else(|| enumerate_hardware_adapters().into_iter().next())?;
 
         Some(Self {
-            name: Some(chosen.name),
+            name: Some(chosen.name.into()),
             vram_total_mb: (chosen.dedicated_vram_mb > 0).then_some(chosen.dedicated_vram_mb),
         })
     }

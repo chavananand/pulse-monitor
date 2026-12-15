@@ -1,4 +1,9 @@
 //! Direct2D + DirectWrite + DirectComposition hardware-accelerated widget renderer.
+//!
+//! Hot-path rule: drawing a frame creates no COM objects. Text layouts are cached per
+//! on-screen slot and rebuilt only when their string changes; sparkline geometry is
+//! cached per series in local coordinates and rebuilt only when its samples change;
+//! gradient brushes are created once per accent.
 
 use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
@@ -15,7 +20,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -30,7 +36,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTypography,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -41,7 +47,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{Interface, Result, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
@@ -50,6 +56,58 @@ use crate::ui::theme::{
     OUTER_PAD_TOP, OUTER_PAD_X, Palette, SECTION_GAP, SECTION_TOP_Y, WIDGET_WIDTH,
     WINDOW_CORNER_RADIUS,
 };
+
+/// Sparkline height in DIPs. Fixed so gradient brushes can be built once in local space.
+const SPARK_HEIGHT: f32 = 19.0;
+
+// Card indices: select per-card text slots and sparkline caches.
+const CARD_CPU: usize = 0;
+const CARD_GPU: usize = 1;
+const CARD_RAM: usize = 2;
+const CARD_COUNT: usize = 3;
+
+// Text slots. Each on-screen text position owns one cached layout, and always uses
+// the same format, box size and typography, so only its string can invalidate it.
+const SLOT_HEADER: usize = 0;
+const FIELD_LABEL: usize = 0;
+const FIELD_META: usize = 1;
+const FIELD_VALUE: usize = 2;
+const FIELD_DETAIL_LEFT: usize = 3;
+const FIELD_DETAIL_RIGHT: usize = 4;
+const FIELDS_PER_CARD: usize = 5;
+const TEXT_SLOT_COUNT: usize = 1 + CARD_COUNT * FIELDS_PER_CARD;
+
+const fn card_slot(card: usize, field: usize) -> usize {
+    1 + card * FIELDS_PER_CARD + field
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Accent {
+    Cpu,
+    Gpu,
+    Ram,
+    Warn,
+}
+
+impl Accent {
+    /// Card accent, switching to the warning accent under high load.
+    fn for_load(normal: Accent, pct: f32) -> Accent {
+        if pct >= HIGH_LOAD_THRESHOLD {
+            Accent::Warn
+        } else {
+            normal
+        }
+    }
+
+    fn color(self) -> D2D1_COLOR_F {
+        match self {
+            Accent::Cpu => Palette::CPU_ACCENT,
+            Accent::Gpu => Palette::GPU_ACCENT,
+            Accent::Ram => Palette::RAM_ACCENT,
+            Accent::Warn => Palette::WARN_ACCENT,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct CardLayout {
@@ -76,6 +134,31 @@ struct Brushes {
     warn_accent: ID2D1SolidColorBrush,
     live_dot: ID2D1SolidColorBrush,
     scratch: ID2D1SolidColorBrush,
+    /// Sparkline area fills, top (0,0) to bottom (0, SPARK_HEIGHT) in local space.
+    cpu_fill: ID2D1LinearGradientBrush,
+    gpu_fill: ID2D1LinearGradientBrush,
+    ram_fill: ID2D1LinearGradientBrush,
+    warn_fill: ID2D1LinearGradientBrush,
+}
+
+impl Brushes {
+    fn accent(&self, accent: Accent) -> &ID2D1SolidColorBrush {
+        match accent {
+            Accent::Cpu => &self.cpu_accent,
+            Accent::Gpu => &self.gpu_accent,
+            Accent::Ram => &self.ram_accent,
+            Accent::Warn => &self.warn_accent,
+        }
+    }
+
+    fn fill(&self, accent: Accent) -> &ID2D1LinearGradientBrush {
+        match accent {
+            Accent::Cpu => &self.cpu_fill,
+            Accent::Gpu => &self.gpu_fill,
+            Accent::Ram => &self.ram_fill,
+            Accent::Warn => &self.warn_fill,
+        }
+    }
 }
 
 struct TextStyles {
@@ -86,6 +169,48 @@ struct TextStyles {
     detail_left: IDWriteTextFormat,
     detail_right: IDWriteTextFormat,
     tabular: IDWriteTypography,
+}
+
+/// Last string drawn in a text slot and its layout.
+#[derive(Default)]
+struct CachedText {
+    text: String,
+    layout: Option<IDWriteTextLayout>,
+}
+
+/// Sparkline geometry in local coordinates, keyed by the samples it was built from.
+struct SparkCache {
+    data: [f32; SPARKLINE_CAPACITY],
+    count: usize,
+    width: f32,
+    line: Option<ID2D1PathGeometry>,
+    fill: Option<ID2D1PathGeometry>,
+}
+
+impl Default for SparkCache {
+    fn default() -> Self {
+        Self {
+            data: [0.0; SPARKLINE_CAPACITY],
+            count: 0,
+            width: 0.0,
+            line: None,
+            fill: None,
+        }
+    }
+}
+
+impl SparkCache {
+    fn matches(&self, samples: &[f32], width: f32) -> bool {
+        self.line.is_some() && self.width == width && self.data[..self.count] == *samples
+    }
+}
+
+/// Counts of objects created while drawing, used by tests to prove caching works.
+#[cfg(test)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+struct RenderStats {
+    text_layouts_built: usize,
+    sparklines_built: usize,
 }
 
 pub struct D2DRenderer {
@@ -102,6 +227,10 @@ pub struct D2DRenderer {
     scratch_str: String,
     scratch_utf16: Vec<u16>,
     spark_buf: [f32; SPARKLINE_CAPACITY],
+    text_cache: [CachedText; TEXT_SLOT_COUNT],
+    spark_cache: [SparkCache; CARD_COUNT],
+    #[cfg(test)]
+    stats: RenderStats,
 }
 
 impl D2DRenderer {
@@ -173,6 +302,10 @@ impl D2DRenderer {
                 scratch_str: String::with_capacity(64),
                 scratch_utf16: Vec::with_capacity(64),
                 spark_buf: [0.0; SPARKLINE_CAPACITY],
+                text_cache: std::array::from_fn(|_| CachedText::default()),
+                spark_cache: std::array::from_fn(|_| SparkCache::default()),
+                #[cfg(test)]
+                stats: RenderStats::default(),
             })
         }
     }
@@ -308,6 +441,7 @@ impl D2DRenderer {
 
             // Minimal wordmark
             self.draw_text(
+                SLOT_HEADER,
                 "PULSE",
                 OUTER_PAD_X + 11.0,
                 OUTER_PAD_TOP + 2.5,
@@ -397,14 +531,7 @@ impl D2DRenderer {
         }
     }
 
-    unsafe fn draw_progress_bar(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        pct: f32,
-        accent: &ID2D1SolidColorBrush,
-    ) {
+    unsafe fn draw_progress_bar(&self, x: f32, y: f32, w: f32, pct: f32, accent: Accent) {
         unsafe {
             let h = 3.5;
             let r = h * 0.5;
@@ -434,7 +561,8 @@ impl D2DRenderer {
                     radiusX: r,
                     radiusY: r,
                 };
-                self.d2d_ctx.FillRoundedRectangle(&fill, accent);
+                self.d2d_ctx
+                    .FillRoundedRectangle(&fill, self.brushes.accent(accent));
             }
         }
     }
@@ -448,6 +576,7 @@ impl D2DRenderer {
         let CardLayout { y, w, h, expand } = layout;
         let snap = &state.snapshot;
         let initialized = state.initialized;
+        let card = CARD_CPU;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -456,6 +585,7 @@ impl D2DRenderer {
             let inner_w = w - 20.0;
 
             self.draw_text(
+                card_slot(card, FIELD_LABEL),
                 "CPU",
                 inner_x,
                 y + 6.5,
@@ -484,6 +614,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_META),
                 inner_x + 34.0,
                 y + 7.5,
                 80.0,
@@ -512,6 +643,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_VALUE),
                 inner_x + inner_w - 64.0,
                 y + 5.0,
                 64.0,
@@ -521,17 +653,8 @@ impl D2DRenderer {
                 true,
             )?;
 
-            let accent_color = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                Palette::WARN_ACCENT
-            } else {
-                Palette::CPU_ACCENT
-            };
-            let bar_brush = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                &self.brushes.warn_accent
-            } else {
-                &self.brushes.cpu_accent
-            };
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, bar_brush);
+            let accent = Accent::for_load(Accent::Cpu, anim_pct);
+            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
 
             if expand > 0.25 {
                 let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
@@ -541,6 +664,7 @@ impl D2DRenderer {
                     "Initializing sensors…"
                 };
                 self.draw_expanded_details(
+                    card,
                     inner_x,
                     y + 36.0,
                     inner_w,
@@ -549,7 +673,7 @@ impl D2DRenderer {
                     snap.cpu.clock_mhz,
                     snap.cpu.power_watts,
                     &state.cpu_history,
-                    accent_color,
+                    accent,
                     alpha,
                 )?;
             }
@@ -567,6 +691,7 @@ impl D2DRenderer {
         let CardLayout { y, w, h, expand } = layout;
         let snap = &state.snapshot;
         let initialized = state.initialized;
+        let card = CARD_GPU;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -575,6 +700,7 @@ impl D2DRenderer {
             let inner_w = w - 20.0;
 
             self.draw_text(
+                card_slot(card, FIELD_LABEL),
                 "GPU",
                 inner_x,
                 y + 6.5,
@@ -613,6 +739,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_META),
                 inner_x + 34.0,
                 y + 7.5,
                 172.0,
@@ -640,6 +767,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_VALUE),
                 inner_x + inner_w - 64.0,
                 y + 5.0,
                 64.0,
@@ -649,17 +777,8 @@ impl D2DRenderer {
                 true,
             )?;
 
-            let accent_color = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                Palette::WARN_ACCENT
-            } else {
-                Palette::GPU_ACCENT
-            };
-            let bar_brush = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                &self.brushes.warn_accent
-            } else {
-                &self.brushes.gpu_accent
-            };
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, bar_brush);
+            let accent = Accent::for_load(Accent::Gpu, anim_pct);
+            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
 
             if expand > 0.25 {
                 let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
@@ -669,6 +788,7 @@ impl D2DRenderer {
                     "Initializing sensors…"
                 };
                 self.draw_expanded_details(
+                    card,
                     inner_x,
                     y + 36.0,
                     inner_w,
@@ -677,7 +797,7 @@ impl D2DRenderer {
                     snap.gpu.clock_mhz,
                     snap.gpu.power_watts,
                     &state.gpu_history,
-                    accent_color,
+                    accent,
                     alpha,
                 )?;
             }
@@ -695,6 +815,7 @@ impl D2DRenderer {
         let CardLayout { y, w, h, expand } = layout;
         let snap = &state.snapshot;
         let initialized = state.initialized;
+        let card = CARD_RAM;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -703,6 +824,7 @@ impl D2DRenderer {
             let inner_w = w - 20.0;
 
             self.draw_text(
+                card_slot(card, FIELD_LABEL),
                 "RAM",
                 inner_x,
                 y + 6.5,
@@ -730,6 +852,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_META),
                 inner_x + 36.0,
                 y + 7.5,
                 156.0,
@@ -757,6 +880,7 @@ impl D2DRenderer {
                 }
             };
             self.draw_scratch_text(
+                card_slot(card, FIELD_VALUE),
                 inner_x + inner_w - 64.0,
                 y + 5.0,
                 64.0,
@@ -766,17 +890,8 @@ impl D2DRenderer {
                 true,
             )?;
 
-            let accent_color = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                Palette::WARN_ACCENT
-            } else {
-                Palette::RAM_ACCENT
-            };
-            let bar_brush = if anim_pct >= HIGH_LOAD_THRESHOLD {
-                &self.brushes.warn_accent
-            } else {
-                &self.brushes.ram_accent
-            };
-            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, bar_brush);
+            let accent = Accent::for_load(Accent::Ram, anim_pct);
+            self.draw_progress_bar(inner_x, y + 27.5, inner_w, anim_pct, accent);
 
             if expand > 0.25 {
                 let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
@@ -791,6 +906,7 @@ impl D2DRenderer {
                     "Initializing sensors…"
                 };
                 self.draw_text(
+                    card_slot(card, FIELD_DETAIL_LEFT),
                     left_label,
                     inner_x,
                     y + 36.0,
@@ -814,6 +930,7 @@ impl D2DRenderer {
                     }
                 }
                 self.draw_scratch_text(
+                    card_slot(card, FIELD_DETAIL_RIGHT),
                     inner_x + inner_w - 110.0,
                     y + 36.0,
                     110.0,
@@ -824,12 +941,12 @@ impl D2DRenderer {
                 )?;
 
                 self.draw_sparkline(
+                    card,
                     inner_x,
                     y + 53.0,
                     inner_w,
-                    19.0,
                     &state.ram_history,
-                    accent_color,
+                    accent,
                     alpha,
                 )?;
             }
@@ -841,6 +958,7 @@ impl D2DRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_expanded_details(
         &mut self,
+        card: usize,
         x: f32,
         y: f32,
         w: f32,
@@ -849,7 +967,7 @@ impl D2DRenderer {
         clock_mhz: Option<u32>,
         power_watts: Option<f32>,
         history: &RingHistory<SPARKLINE_CAPACITY>,
-        accent: D2D1_COLOR_F,
+        accent: Accent,
         alpha: f32,
     ) -> Result<()> {
         unsafe {
@@ -859,6 +977,7 @@ impl D2DRenderer {
             scratch_brush.SetColor(&left_color);
 
             self.draw_text(
+                card_slot(card, FIELD_DETAIL_LEFT),
                 chip_name,
                 x,
                 y,
@@ -895,6 +1014,7 @@ impl D2DRenderer {
                 }
             }
             self.draw_scratch_text(
+                card_slot(card, FIELD_DETAIL_RIGHT),
                 x + w - 116.0,
                 y,
                 116.0,
@@ -904,22 +1024,25 @@ impl D2DRenderer {
                 true,
             )?;
 
-            self.draw_sparkline(x, y + 17.0, w, 19.0, history, accent, alpha)?;
+            self.draw_sparkline(card, x, y + 17.0, w, history, accent, alpha)?;
             Ok(())
         }
     }
 
+    /// Draws a sparkline at (`x`, `y`). Geometry lives in local space and is cached per
+    /// card, so moving (expand animation) or fading never rebuilds it; only new samples do.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_sparkline(
         &mut self,
+        card: usize,
         x: f32,
         y: f32,
         w: f32,
-        h: f32,
         history: &RingHistory<SPARKLINE_CAPACITY>,
-        accent: D2D1_COLOR_F,
+        accent: Accent,
         alpha: f32,
     ) -> Result<()> {
+        let h = SPARK_HEIGHT;
         unsafe {
             let count = history.write_ordered(&mut self.spark_buf);
             if count < 2 {
@@ -939,104 +1062,37 @@ impl D2DRenderer {
                 return Ok(());
             }
 
-            let step_x = w / (SPARKLINE_CAPACITY - 1) as f32;
-            let start_x = x + (SPARKLINE_CAPACITY - count) as f32 * step_x;
-            let bottom_y = y + h;
-
-            let mut stroke_color = accent;
-            stroke_color.a *= 0.85 * alpha;
-            self.brushes.scratch.SetColor(&stroke_color);
-            let stroke_brush = &self.brushes.scratch;
-
-            let mut top_fill = accent;
-            top_fill.a = 0.20 * alpha;
-            let mut bottom_fill = accent;
-            bottom_fill.a = 0.0;
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: top_fill,
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: bottom_fill,
-                },
-            ];
-            let stop_coll = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.d2d_ctx,
-                &stops,
-                windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { x, y },
-                endPoint: Vector2 { x, y: bottom_y },
-            };
-            let fill_brush =
-                self.d2d_ctx
-                    .CreateLinearGradientBrush(&grad_props, None, &stop_coll)?;
-
-            // Build smoothed stroke + closed fill geometries
-            let line_geo = self.d2d_factory.CreatePathGeometry()?;
-            let fill_geo = self.d2d_factory.CreatePathGeometry()?;
-            let line_sink = line_geo.Open()?;
-            let fill_sink = fill_geo.Open()?;
-
-            let point_at = |i: usize| -> Vector2 {
-                let val = self.spark_buf[i].clamp(0.0, 100.0) / 100.0;
-                Vector2 {
-                    x: start_x + i as f32 * step_x,
-                    y: bottom_y - val * (h - 2.0) - 1.0,
-                }
-            };
-
-            let p0 = point_at(0);
-            line_sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-            fill_sink.BeginFigure(
-                Vector2 {
-                    x: p0.x,
-                    y: bottom_y,
-                },
-                D2D1_FIGURE_BEGIN_FILLED,
-            );
-            fill_sink.AddLine(p0);
-
-            for i in 1..count {
-                let prev = point_at(i - 1);
-                let curr = point_at(i);
-                let mid = Vector2 {
-                    x: (prev.x + curr.x) * 0.5,
-                    y: (prev.y + curr.y) * 0.5,
-                };
-                if i == 1 {
-                    line_sink.AddLine(mid);
-                    fill_sink.AddLine(mid);
-                } else {
-                    let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
-                        point1: prev,
-                        point2: mid,
-                    };
-                    line_sink.AddQuadraticBezier(&seg);
-                    fill_sink.AddQuadraticBezier(&seg);
+            let samples = &self.spark_buf[..count];
+            let cache = &mut self.spark_cache[card];
+            if !cache.matches(samples, w) {
+                let (line, fill) = build_sparkline_geometry(&self.d2d_factory, samples, w, h)?;
+                cache.data[..count].copy_from_slice(samples);
+                cache.count = count;
+                cache.width = w;
+                cache.line = Some(line);
+                cache.fill = Some(fill);
+                #[cfg(test)]
+                {
+                    self.stats.sparklines_built += 1;
                 }
             }
+            let cache = &self.spark_cache[card];
+            let (Some(line), Some(fill)) = (cache.line.as_ref(), cache.fill.as_ref()) else {
+                return Ok(());
+            };
 
-            let last = point_at(count - 1);
-            line_sink.AddLine(last);
-            fill_sink.AddLine(last);
-            fill_sink.AddLine(Vector2 {
-                x: last.x,
-                y: bottom_y,
-            });
+            let fill_brush = self.brushes.fill(accent);
+            fill_brush.SetOpacity(alpha);
 
-            line_sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            line_sink.Close()?;
-            fill_sink.Close()?;
+            let mut stroke_color = accent.color();
+            stroke_color.a *= 0.85 * alpha;
+            self.brushes.scratch.SetColor(&stroke_color);
 
-            self.d2d_ctx.FillGeometry(&fill_geo, &fill_brush, None);
+            self.d2d_ctx.SetTransform(&Matrix3x2::translation(x, y));
+            self.d2d_ctx.FillGeometry(fill, fill_brush, None);
             self.d2d_ctx
-                .DrawGeometry(&line_geo, stroke_brush, 1.35, Some(&self.round_stroke));
+                .DrawGeometry(line, &self.brushes.scratch, 1.35, Some(&self.round_stroke));
+            self.d2d_ctx.SetTransform(&Matrix3x2::identity());
             Ok(())
         }
     }
@@ -1044,6 +1100,7 @@ impl D2DRenderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_text(
         &mut self,
+        slot: usize,
         text: &str,
         x: f32,
         y: f32,
@@ -1055,12 +1112,15 @@ impl D2DRenderer {
     ) -> Result<()> {
         self.scratch_str.clear();
         self.scratch_str.push_str(text);
-        unsafe { self.draw_scratch_text(x, y, max_w, max_h, format, brush, tabular) }
+        unsafe { self.draw_scratch_text(slot, x, y, max_w, max_h, format, brush, tabular) }
     }
 
+    /// Draws `scratch_str` in `slot`, rebuilding the slot's layout only if the text changed.
+    /// A slot must always be drawn with the same format, box size and `tabular` flag.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_scratch_text(
         &mut self,
+        slot: usize,
         x: f32,
         y: f32,
         max_w: f32,
@@ -1069,30 +1129,158 @@ impl D2DRenderer {
         brush: &ID2D1SolidColorBrush,
         tabular: bool,
     ) -> Result<()> {
-        self.scratch_utf16.clear();
-        self.scratch_utf16.extend(self.scratch_str.encode_utf16());
-
         unsafe {
-            let layout =
-                self.dwrite_factory
-                    .CreateTextLayout(&self.scratch_utf16, format, max_w, max_h)?;
-            if tabular {
-                layout.SetTypography(
-                    &self.styles.tabular,
-                    DWRITE_TEXT_RANGE {
-                        startPosition: 0,
-                        length: self.scratch_utf16.len() as u32,
-                    },
+            let entry = &mut self.text_cache[slot];
+            if entry.layout.is_none() || entry.text != self.scratch_str {
+                self.scratch_utf16.clear();
+                self.scratch_utf16.extend(self.scratch_str.encode_utf16());
+                let layout = self.dwrite_factory.CreateTextLayout(
+                    &self.scratch_utf16,
+                    format,
+                    max_w,
+                    max_h,
                 )?;
+                if tabular {
+                    layout.SetTypography(
+                        &self.styles.tabular,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: self.scratch_utf16.len() as u32,
+                        },
+                    )?;
+                }
+                entry.text.clear();
+                entry.text.push_str(&self.scratch_str);
+                entry.layout = Some(layout);
+                #[cfg(test)]
+                {
+                    self.stats.text_layouts_built += 1;
+                }
             }
-            self.d2d_ctx.DrawTextLayout(
-                Vector2 { x, y },
-                &layout,
-                brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+
+            if let Some(layout) = self.text_cache[slot].layout.as_ref() {
+                self.d2d_ctx.DrawTextLayout(
+                    Vector2 { x, y },
+                    layout,
+                    brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
             Ok(())
         }
+    }
+}
+
+/// Builds the smoothed stroke and closed area-fill geometries for a sparkline in local
+/// space: origin at the top-left of a `w` x `h` box, newest sample at the right edge.
+unsafe fn build_sparkline_geometry(
+    factory: &ID2D1Factory1,
+    samples: &[f32],
+    w: f32,
+    h: f32,
+) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+    unsafe {
+        let count = samples.len();
+        let step_x = w / (SPARKLINE_CAPACITY - 1) as f32;
+        let start_x = (SPARKLINE_CAPACITY - count) as f32 * step_x;
+        let bottom_y = h;
+
+        let line_geo = factory.CreatePathGeometry()?;
+        let fill_geo = factory.CreatePathGeometry()?;
+        let line_sink = line_geo.Open()?;
+        let fill_sink = fill_geo.Open()?;
+
+        let point_at = |i: usize| -> Vector2 {
+            let val = samples[i].clamp(0.0, 100.0) / 100.0;
+            Vector2 {
+                x: start_x + i as f32 * step_x,
+                y: bottom_y - val * (h - 2.0) - 1.0,
+            }
+        };
+
+        let p0 = point_at(0);
+        line_sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+        fill_sink.BeginFigure(
+            Vector2 {
+                x: p0.x,
+                y: bottom_y,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        fill_sink.AddLine(p0);
+
+        for i in 1..count {
+            let prev = point_at(i - 1);
+            let curr = point_at(i);
+            let mid = Vector2 {
+                x: (prev.x + curr.x) * 0.5,
+                y: (prev.y + curr.y) * 0.5,
+            };
+            if i == 1 {
+                line_sink.AddLine(mid);
+                fill_sink.AddLine(mid);
+            } else {
+                let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: prev,
+                    point2: mid,
+                };
+                line_sink.AddQuadraticBezier(&seg);
+                fill_sink.AddQuadraticBezier(&seg);
+            }
+        }
+
+        let last = point_at(count - 1);
+        line_sink.AddLine(last);
+        fill_sink.AddLine(last);
+        fill_sink.AddLine(Vector2 {
+            x: last.x,
+            y: bottom_y,
+        });
+
+        line_sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        line_sink.Close()?;
+        fill_sink.Close()?;
+        Ok((line_geo.into(), fill_geo.into()))
+    }
+}
+
+/// Vertical area-fill gradient for one accent: 20% accent at the top fading to clear,
+/// spanning (0,0)-(0,SPARK_HEIGHT) in the sparkline's local space. Fade-in is applied
+/// per draw with `SetOpacity`, so the brush never needs rebuilding.
+unsafe fn create_spark_fill(
+    ctx: &ID2D1DeviceContext,
+    accent: Accent,
+) -> Result<ID2D1LinearGradientBrush> {
+    unsafe {
+        let mut top = accent.color();
+        top.a = 0.20;
+        let mut bottom = accent.color();
+        bottom.a = 0.0;
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: top,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: bottom,
+            },
+        ];
+        let stop_coll = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: 0.0, y: 0.0 },
+            endPoint: Vector2 {
+                x: 0.0,
+                y: SPARK_HEIGHT,
+            },
+        };
+        ctx.CreateLinearGradientBrush(&props, None, &stop_coll)
     }
 }
 
@@ -1189,6 +1377,10 @@ unsafe fn create_brushes(ctx: &ID2D1DeviceContext) -> Result<Brushes> {
             warn_accent: ctx.CreateSolidColorBrush(&Palette::WARN_ACCENT, None)?,
             live_dot: ctx.CreateSolidColorBrush(&Palette::LIVE_DOT, None)?,
             scratch: ctx.CreateSolidColorBrush(&Palette::TEXT_PRIMARY, None)?,
+            cpu_fill: create_spark_fill(ctx, Accent::Cpu)?,
+            gpu_fill: create_spark_fill(ctx, Accent::Gpu)?,
+            ram_fill: create_spark_fill(ctx, Accent::Ram)?,
+            warn_fill: create_spark_fill(ctx, Accent::Warn)?,
         })
     }
 }
@@ -1333,6 +1525,141 @@ mod tests {
                 .expect("rebuilt renderer must draw");
 
             drop(second);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn test_window() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                304,
+                292,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        }
+    }
+
+    fn state_with_samples(values: &[f32]) -> MonitorState {
+        let mut state = MonitorState::default();
+        for &v in values {
+            push_sample(&mut state, v);
+        }
+        state
+    }
+
+    fn push_sample(state: &mut MonitorState, v: f32) {
+        let mut snap = crate::hardware::HardwareSnapshot::default();
+        snap.cpu.utilization_pct = Some(v);
+        snap.gpu.utilization_pct = Some(v);
+        snap.memory.utilization_pct = Some(v);
+        state.update(snap);
+    }
+
+    /// Settled animator: expanded view, metric tweens finished at the snapshot values.
+    fn settled_animator(state: &MonitorState) -> UiAnimator {
+        let mut anim = UiAnimator::new(true);
+        anim.set_snapshot(&state.snapshot, 0);
+        anim.advance(10_000);
+        anim
+    }
+
+    /// A frame identical to the previous one must not create any text layout or geometry.
+    #[test]
+    fn repeated_frame_creates_no_layouts_or_geometry() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let state = state_with_samples(&[10.0, 20.0, 30.0]);
+            let anim = settled_animator(&state);
+
+            r.render(&state, &anim, false, false, 292.0)
+                .expect("first frame");
+            assert!(r.stats.text_layouts_built > 0);
+            assert_eq!(r.stats.sparklines_built, 3, "one sparkline per card");
+
+            let before = r.stats;
+            for _ in 0..5 {
+                r.render(&state, &anim, false, false, 292.0)
+                    .expect("repeat frame");
+            }
+            assert_eq!(
+                r.stats, before,
+                "unchanged frames must reuse every cached object"
+            );
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Moving and fading (expand animation) must reuse sparkline geometry.
+    #[test]
+    fn expand_animation_reuses_sparkline_geometry() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let state = state_with_samples(&[10.0, 20.0, 30.0]);
+            let mut anim = UiAnimator::new(false);
+            anim.set_snapshot(&state.snapshot, 0);
+            anim.advance(10_000);
+            anim.set_expanded(true, 0);
+
+            let mut built_during_animation = 0;
+            let mut t = 0;
+            while anim.advance(t) || t == 0 {
+                r.render(&state, &anim, false, false, 292.0).expect("frame");
+                built_during_animation = r.stats.sparklines_built;
+                t += 16;
+            }
+            assert_eq!(
+                built_during_animation, 3,
+                "each sparkline is built once, then moved and faded without rebuilding"
+            );
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// A new sample rebuilds only what changed: the three sparklines, never static labels.
+    #[test]
+    fn new_sample_rebuilds_sparklines_but_not_static_labels() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut state = state_with_samples(&[10.0, 20.0, 30.0]);
+            let anim = settled_animator(&state);
+            r.render(&state, &anim, false, false, 292.0)
+                .expect("first frame");
+
+            let header_layout = r.text_cache[SLOT_HEADER].layout.clone();
+            let cpu_label_layout = r.text_cache[card_slot(CARD_CPU, FIELD_LABEL)]
+                .layout
+                .clone();
+            let sparks_before = r.stats.sparklines_built;
+
+            push_sample(&mut state, 30.0); // Same value: displayed text stays the same.
+            r.render(&state, &anim, false, false, 292.0)
+                .expect("second frame");
+
+            assert_eq!(r.stats.sparklines_built, sparks_before + 3);
+            assert_eq!(r.text_cache[SLOT_HEADER].layout, header_layout);
+            assert_eq!(
+                r.text_cache[card_slot(CARD_CPU, FIELD_LABEL)].layout,
+                cpu_label_layout
+            );
+
+            drop(r);
             let _ = DestroyWindow(hwnd);
         }
     }

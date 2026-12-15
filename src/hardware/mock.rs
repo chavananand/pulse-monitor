@@ -44,14 +44,14 @@ impl TelemetrySource for MockHardwareSource {
 
         HardwareSnapshot {
             cpu: CpuMetrics {
-                name: Some("Intel Core i5-12400F".to_string()),
+                name: Some("Intel Core i5-12400F".into()),
                 utilization_pct: Some(cpu_util),
                 temperature_c: Some(cpu_temp),
                 clock_mhz: Some(cpu_clock),
                 power_watts: Some(cpu_watts),
             },
             gpu: GpuMetrics {
-                name: Some("NVIDIA RTX 3060 Ti".to_string()),
+                name: Some("NVIDIA RTX 3060 Ti".into()),
                 utilization_pct: Some(gpu_util),
                 temperature_c: Some(gpu_temp),
                 vram_used_mb: Some(vram_used_mb),

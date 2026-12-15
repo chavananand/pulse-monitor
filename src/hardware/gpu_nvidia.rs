@@ -1,5 +1,7 @@
 //! NVIDIA GPU monitoring via dynamic NVML loading (`nvml-wrapper`).
 
+use std::sync::Arc;
+
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 
@@ -11,7 +13,7 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 pub struct NvidiaGpuProvider {
     nvml: Nvml,
     device_index: u32,
-    cached_name: Option<String>,
+    cached_name: Option<Arc<str>>,
 }
 
 impl NvidiaGpuProvider {
@@ -52,7 +54,7 @@ impl NvidiaGpuProvider {
             .device_by_index(device_index)
             .ok()
             .and_then(|d| d.name().ok())
-            .map(|n| normalize_gpu_name(&n));
+            .map(|n| Arc::from(normalize_gpu_name(&n)));
 
         Some(Self {
             nvml,

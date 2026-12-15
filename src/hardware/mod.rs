@@ -13,6 +13,8 @@ pub mod system;
 
 pub use system::SystemTelemetrySource;
 
+use std::sync::Arc;
+
 /// Point-in-time hardware telemetry snapshot.
 /// Unavailable sensors are represented as `None` and rendered as `N/A`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,7 +26,7 @@ pub struct HardwareSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuMetrics {
-    pub name: Option<String>,
+    pub name: Option<Arc<str>>,
     pub utilization_pct: Option<f32>,
     pub temperature_c: Option<f32>,
     pub clock_mhz: Option<u32>,
@@ -33,7 +35,7 @@ pub struct CpuMetrics {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuMetrics {
-    pub name: Option<String>,
+    pub name: Option<Arc<str>>,
     pub utilization_pct: Option<f32>,
     pub temperature_c: Option<f32>,
     pub vram_used_mb: Option<u64>,
