@@ -1,0 +1,13 @@
+[package]
+name = "pulse-monitor"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, low-overhead Windows 11 desktop performance widget"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
