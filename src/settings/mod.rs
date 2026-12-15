@@ -37,11 +37,42 @@ impl WindowLayer {
     }
 }
 
+/// How much the widget shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// One slim strip: CPU, GPU and RAM side by side with tiny traces.
+    Mini,
+    /// Three rows with numerals, meta lines and traces.
+    #[default]
+    Compact,
+    /// Compact plus a details line per row.
+    Expanded,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Mini => "mini",
+            ViewMode::Compact => "compact",
+            ViewMode::Expanded => "expanded",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().trim_matches('"') {
+            "mini" => Some(ViewMode::Mini),
+            "compact" => Some(ViewMode::Compact),
+            "expanded" => Some(ViewMode::Expanded),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub poll_interval_ms: u64,
     pub layer: WindowLayer,
-    pub compact_view: bool,
+    pub view: ViewMode,
     pub opacity: f32,
     pub click_through: bool,
     pub start_with_windows: bool,
@@ -54,7 +85,7 @@ impl Default for AppConfig {
         Self {
             poll_interval_ms: 1500,
             layer: WindowLayer::Desktop,
-            compact_view: true,
+            view: ViewMode::Compact,
             opacity: 0.92,
             click_through: false,
             start_with_windows: false,
@@ -117,7 +148,7 @@ impl AppConfig {
         out.push_str("# Pulse Monitor configuration\n");
         let _ = writeln!(out, "poll_interval_ms = {}", cfg.poll_interval_ms);
         let _ = writeln!(out, "layer = \"{}\"", cfg.layer.as_str());
-        let _ = writeln!(out, "compact_view = {}", cfg.compact_view);
+        let _ = writeln!(out, "view = \"{}\"", cfg.view.as_str());
         let _ = writeln!(out, "opacity = {:.2}", cfg.opacity);
         let _ = writeln!(out, "click_through = {}", cfg.click_through);
         let _ = writeln!(out, "start_with_windows = {}", cfg.start_with_windows);
@@ -153,9 +184,19 @@ impl AppConfig {
                 }
                 // Legacy `always_on_top` (before desktop mode) is ignored on purpose:
                 // configs written by older builds move to the new desktop default.
+                "view" => {
+                    if let Some(v) = ViewMode::parse(val) {
+                        cfg.view = v;
+                    }
+                }
+                // Legacy key from before mini mode.
                 "compact_view" => {
-                    if let Ok(v) = val.parse::<bool>() {
-                        cfg.compact_view = v;
+                    if let Ok(compact) = val.parse::<bool>() {
+                        cfg.view = if compact {
+                            ViewMode::Compact
+                        } else {
+                            ViewMode::Expanded
+                        };
                     }
                 }
                 "opacity" => {
@@ -209,7 +250,7 @@ mod tests {
         let original = AppConfig {
             poll_interval_ms: 2000,
             layer: WindowLayer::OnTop,
-            compact_view: false,
+            view: ViewMode::Expanded,
             opacity: 0.75,
             click_through: true,
             start_with_windows: true,
@@ -246,7 +287,7 @@ mod tests {
         let cfg = AppConfig {
             poll_interval_ms: 1000,
             layer: WindowLayer::OnTop,
-            compact_view: true,
+            view: ViewMode::Mini,
             opacity: 0.80,
             click_through: false,
             start_with_windows: false,
@@ -269,7 +310,7 @@ mod tests {
     fn legacy_always_on_top_config_moves_to_desktop_default() {
         let parsed = AppConfig::from_toml_str("always_on_top = true\ncompact_view = false\n");
         assert_eq!(parsed.layer, WindowLayer::Desktop);
-        assert!(!parsed.compact_view, "other keys still load");
+        assert_eq!(parsed.view, ViewMode::Expanded, "other keys still load");
     }
 
     #[test]
@@ -281,5 +322,38 @@ mod tests {
         let encoded = cfg.to_toml_string();
         assert!(encoded.contains("layer = \"on_top\""), "{encoded}");
         assert_eq!(AppConfig::from_toml_str(&encoded).layer, WindowLayer::OnTop);
+    }
+
+    #[test]
+    fn legacy_compact_view_maps_to_view_mode() {
+        assert_eq!(
+            AppConfig::from_toml_str("compact_view = true").view,
+            ViewMode::Compact
+        );
+        assert_eq!(
+            AppConfig::from_toml_str("compact_view = false").view,
+            ViewMode::Expanded
+        );
+    }
+
+    #[test]
+    fn view_mode_round_trips() {
+        for view in [ViewMode::Mini, ViewMode::Compact, ViewMode::Expanded] {
+            let cfg = AppConfig {
+                view,
+                ..AppConfig::default()
+            };
+            assert_eq!(AppConfig::from_toml_str(&cfg.to_toml_string()).view, view);
+        }
+    }
+
+    /// Real config files have CRLF line endings, blank lines and keys in any order.
+    #[test]
+    fn view_parses_from_a_real_world_config_file() {
+        let raw = "# Pulse Monitor configuration\r\npoll_interval_ms = 1500\r\n\r\n\r\n\
+                   opacity = 1.00\r\nwindow_y = 280\r\n\nlayer = \"on_top\"\nview = \"expanded\"\n";
+        let cfg = AppConfig::from_toml_str(raw);
+        assert_eq!(cfg.view, ViewMode::Expanded);
+        assert_eq!(cfg.layer, WindowLayer::OnTop);
     }
 }

@@ -40,10 +40,12 @@ use crate::monitoring::{MonitorState, TelemetryCache};
 use crate::platform::system_theme::SystemTheme;
 use crate::platform::tray::TrayIcon;
 use crate::platform::{acrylic, autostart};
-use crate::settings::{AppConfig, WindowLayer};
+use crate::settings::{AppConfig, ViewMode, WindowLayer};
 use crate::ui::animator::UiAnimator;
 use crate::ui::renderer::D2DRenderer;
-use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, ThemeColors, WIDGET_WIDTH};
+use crate::ui::theme::{
+    self, COMPACT_HEIGHT, EXPANDED_HEIGHT, MINI_HEIGHT, ThemeColors, WIDGET_WIDTH,
+};
 
 const TIMER_ANIM: usize = 2;
 const TIMER_RECOVER: usize = 3;
@@ -55,7 +57,6 @@ const WM_APP_TELEMETRY: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const MENU_TOGGLE_VISIBILITY: u32 = 1001;
-const MENU_TOGGLE_VIEW: u32 = 1002;
 const MENU_TOGGLE_CLICK_THROUGH: u32 = 1004;
 const MENU_TOGGLE_AUTOSTART: u32 = 1005;
 const MENU_TOGGLE_PAUSE: u32 = 1006;
@@ -73,6 +74,10 @@ const MENU_INTERVAL_2000: u32 = 1203;
 
 const MENU_LAYER_DESKTOP: u32 = 1301;
 const MENU_LAYER_ON_TOP: u32 = 1302;
+
+const MENU_VIEW_MINI: u32 = 1401;
+const MENU_VIEW_COMPACT: u32 = 1402;
+const MENU_VIEW_EXPANDED: u32 = 1403;
 
 const OPACITY_PRESETS: &[(u32, f32, PCWSTR)] = &[
     (MENU_OPACITY_100, 1.00, w!("100%")),
@@ -141,9 +146,21 @@ impl WidgetApp {
         self.start_time.elapsed().as_millis() as u64
     }
 
+    fn is_mini(&self) -> bool {
+        self.config.view == ViewMode::Mini
+    }
+
     fn logical_height(&self) -> f32 {
+        if self.is_mini() {
+            return MINI_HEIGHT;
+        }
         let p = self.animator.expand_progress();
         COMPACT_HEIGHT + (EXPANDED_HEIGHT - COMPACT_HEIGHT) * p
+    }
+
+    /// Whether a point (DIPs) is on the expand handle. Mini view has no handle.
+    fn on_expand_handle(&self, x_dip: f32, y_dip: f32) -> bool {
+        !self.is_mini() && theme::toggle_button_rect(self.logical_height()).contains(x_dip, y_dip)
     }
 
     fn dip_to_px(&self, dip: f32) -> i32 {
@@ -226,6 +243,7 @@ impl WidgetApp {
         self.sync_window_size_if_needed();
         let logical_h = self.logical_height();
         let paused = self.is_paused();
+        let mini = self.is_mini();
         let Some(renderer) = self.renderer.as_mut() else {
             return Err(E_FAIL.into());
         };
@@ -235,6 +253,7 @@ impl WidgetApp {
             self.acrylic_active,
             paused,
             logical_h,
+            mini,
         )
     }
 
@@ -331,11 +350,21 @@ impl WidgetApp {
         self.render();
     }
 
+    /// Expand handle: switches between compact and expanded.
     fn toggle_expanded(&mut self) {
+        let next = if self.config.view == ViewMode::Expanded {
+            ViewMode::Compact
+        } else {
+            ViewMode::Expanded
+        };
+        self.set_view(next);
+    }
+
+    /// Compact and expanded animate into each other; mini switches instantly.
+    fn set_view(&mut self, view: ViewMode) {
         let now = self.now_ms();
-        self.config.compact_view = !self.config.compact_view;
-        let expanded = !self.config.compact_view;
-        self.animator.set_expanded(expanded, now);
+        self.config.view = view;
+        self.animator.set_expanded(view == ViewMode::Expanded, now);
         self.ensure_anim_timer();
         self.render();
         self.persist_config();
@@ -433,11 +462,11 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
         RegisterClassExW(&wc);
 
         let sys_dpi = GetDpiForSystem().max(96) as f32;
-        let expanded = !config.compact_view;
-        let initial_logical_h = if expanded {
-            EXPANDED_HEIGHT
-        } else {
-            COMPACT_HEIGHT
+        let expanded = config.view == ViewMode::Expanded;
+        let initial_logical_h = match config.view {
+            ViewMode::Mini => MINI_HEIGHT,
+            ViewMode::Compact => COMPACT_HEIGHT,
+            ViewMode::Expanded => EXPANDED_HEIGHT,
         };
         let init_w = (WIDGET_WIDTH * sys_dpi / 96.0).round() as i32;
         let init_h = (initial_logical_h * sys_dpi / 96.0).round() as i32;
@@ -752,7 +781,7 @@ impl WidgetApp {
                     let (x_px, y_px) = lparam_point(lparam);
                     let (x_dip, y_dip) = (self.px_to_dip(x_px), self.px_to_dip(y_px));
 
-                    if theme::toggle_button_rect(self.logical_height()).contains(x_dip, y_dip) {
+                    if self.on_expand_handle(x_dip, y_dip) {
                         self.pending_toggle_click = true;
                     } else {
                         self.pending_toggle_click = false;
@@ -794,8 +823,7 @@ impl WidgetApp {
                     }
 
                     let (x_px, y_px) = lparam_point(lparam);
-                    let hovered = theme::toggle_button_rect(self.logical_height())
-                        .contains(self.px_to_dip(x_px), self.px_to_dip(y_px));
+                    let hovered = self.on_expand_handle(self.px_to_dip(x_px), self.px_to_dip(y_px));
                     let now = self.now_ms();
                     self.animator.set_toggle_hovered(hovered, now);
                     self.animator.set_widget_hovered(true, now);
@@ -827,7 +855,7 @@ impl WidgetApp {
                     } else if self.pending_toggle_click {
                         self.pending_toggle_click = false;
                         let _ = ReleaseCapture();
-                        if theme::toggle_button_rect(self.logical_height()).contains(x_dip, y_dip) {
+                        if self.on_expand_handle(x_dip, y_dip) {
                             self.toggle_expanded();
                         }
                     }
@@ -880,11 +908,11 @@ impl WidgetApp {
 /// timer and paint messages to `wnd_proc`, so the app must not be borrowed while
 /// it runs: state is read before and the command applied after, each in a short borrow.
 unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
-    let Ok((visible, expanded, paused, layer, click_through, opacity, interval_ms)) =
+    let Ok((visible, view, paused, layer, click_through, opacity, interval_ms)) =
         cell.try_borrow().map(|app| {
             (
                 app.visible,
-                !app.config.compact_view,
+                app.config.view,
                 app.manual_pause,
                 app.config.layer,
                 app.config.click_through,
@@ -916,6 +944,13 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
             let _ = DestroyMenu(menu);
             return;
         };
+        let Ok(view_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(layer_menu);
+            let _ = DestroyMenu(interval_menu);
+            let _ = DestroyMenu(opacity_menu);
+            let _ = DestroyMenu(menu);
+            return;
+        };
 
         let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
 
@@ -927,12 +962,14 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBILITY as usize, vis_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let _ = AppendMenuW(
-            menu,
-            check(expanded),
-            MENU_TOGGLE_VIEW as usize,
-            w!("Expanded View"),
-        );
+        for (id, mode, label) in [
+            (MENU_VIEW_MINI, ViewMode::Mini, w!("Mini")),
+            (MENU_VIEW_COMPACT, ViewMode::Compact, w!("Compact")),
+            (MENU_VIEW_EXPANDED, ViewMode::Expanded, w!("Expanded")),
+        ] {
+            let _ = AppendMenuW(view_menu, check(view == mode), id as usize, label);
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, view_menu.0 as usize, w!("View"));
         let _ = AppendMenuW(
             layer_menu,
             check(layer == WindowLayer::Desktop),
@@ -1003,7 +1040,7 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         );
         // Per Win32 TrackPopupMenu guidance, post WM_NULL so clicking outside dismisses cleanly.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        // DestroyMenu recursively frees submenus (`layer_menu`, `opacity_menu`, `interval_menu`).
+        // DestroyMenu recursively frees submenus (view, layer, opacity, interval).
         let _ = DestroyMenu(menu);
         cmd.0 as u32
     };
@@ -1021,7 +1058,9 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
 
     match cmd {
         MENU_TOGGLE_VISIBILITY => app.toggle_visibility(),
-        MENU_TOGGLE_VIEW => app.toggle_expanded(),
+        MENU_VIEW_MINI => app.set_view(ViewMode::Mini),
+        MENU_VIEW_COMPACT => app.set_view(ViewMode::Compact),
+        MENU_VIEW_EXPANDED => app.set_view(ViewMode::Expanded),
         MENU_LAYER_DESKTOP => app.set_layer(WindowLayer::Desktop),
         MENU_LAYER_ON_TOP => app.set_layer(WindowLayer::OnTop),
         MENU_TOGGLE_CLICK_THROUGH => app.toggle_click_through(),

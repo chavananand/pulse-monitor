@@ -28,6 +28,11 @@ pub const TRACE_HEIGHT: f32 = 16.0;
 /// Depth of the light sheen at the top of the plate.
 pub const SHEEN_DEPTH: f32 = 64.0;
 
+/// Mini view: one strip with three columns.
+pub const MINI_HEIGHT: f32 = 48.0;
+pub const MINI_COL_GAP: f32 = 14.0;
+pub const MINI_TRACE_HEIGHT: f32 = 9.0;
+
 pub const COMPACT_HEIGHT: f32 = TOP_PAD + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
 pub const EXPANDED_HEIGHT: f32 = COMPACT_HEIGHT + 3.0 * ROW_DETAIL_HEIGHT;
 
@@ -72,8 +77,10 @@ pub struct ThemeColors {
     pub faint: D2D1_COLOR_F,
     /// Floor line under each trace, so an idle trace still has a ground.
     pub baseline: D2D1_COLOR_F,
-    /// Top of the area under a trace; fades to clear at the floor.
-    pub trace_fill_top: D2D1_COLOR_F,
+    /// Opacity at the top of the load-tinted area under a trace; fades to clear.
+    pub trace_tint_alpha: f32,
+    /// Opacity of the warm sheen and edge at full ambient warmth.
+    pub warmth_alpha: f32,
     /// Load scale.
     pub calm: D2D1_COLOR_F,
     pub warm: D2D1_COLOR_F,
@@ -108,7 +115,8 @@ impl ThemeColors {
             mist: rgba(163, 172, 184, 0.92),
             faint: rgba(112, 121, 134, 0.90),
             baseline: rgba(255, 255, 255, 0.07),
-            trace_fill_top: rgba(255, 255, 255, 0.10),
+            trace_tint_alpha: 0.20,
+            warmth_alpha: 0.22,
             calm: calm.unwrap_or(DARK_CALM),
             warm: rgba(240, 193, 119, 1.0),
             hot: rgba(240, 138, 126, 1.0),
@@ -128,7 +136,8 @@ impl ThemeColors {
             mist: rgba(74, 84, 96, 0.95),
             faint: rgba(104, 113, 125, 0.95),
             baseline: rgba(0, 0, 0, 0.09),
-            trace_fill_top: rgba(0, 0, 0, 0.06),
+            trace_tint_alpha: 0.16,
+            warmth_alpha: 0.30,
             calm: calm.unwrap_or(LIGHT_CALM),
             warm: rgba(196, 128, 22, 1.0),
             hot: rgba(205, 78, 64, 1.0),
@@ -160,17 +169,74 @@ impl ThemeColors {
     }
 }
 
+/// How warm the glass looks: 0 below 60 % peak load, rising smoothly to 1 at 95 %.
+pub fn ambient_warmth(peak_pct: f32) -> f32 {
+    if !peak_pct.is_finite() {
+        return 0.0;
+    }
+    let t = ((peak_pct - 60.0) / 35.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn rgb_color(c: Rgb) -> D2D1_COLOR_F {
     rgba(c.0, c.1, c.2, 1.0)
 }
 
+/// Blends two colors around the color wheel (shortest way), so blue to amber passes
+/// through green and yellow instead of muddy grey. Saturation, lightness and alpha
+/// blend linearly.
 fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let (ha, sa, la) = rgb_to_hsl(a);
+    let (hb, sb, lb) = rgb_to_hsl(b);
+    let mut dh = hb - ha;
+    if dh > 180.0 {
+        dh -= 360.0;
+    } else if dh < -180.0 {
+        dh += 360.0;
+    }
+    let h = (ha + dh * t).rem_euclid(360.0);
+    let (r, g, bl) = hsl_to_rgb(h, sa + (sb - sa) * t, la + (lb - la) * t);
     D2D1_COLOR_F {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
+        r,
+        g,
+        b: bl,
         a: a.a + (b.a - a.a) * t,
     }
+}
+
+/// Hue in degrees, saturation and lightness in 0..=1.
+fn rgb_to_hsl(c: D2D1_COLOR_F) -> (f32, f32, f32) {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == c.r {
+        60.0 * ((c.g - c.b) / d).rem_euclid(6.0)
+    } else if max == c.g {
+        60.0 * ((c.b - c.r) / d + 2.0)
+    } else {
+        60.0 * ((c.r - c.g) / d + 4.0)
+    };
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r + m, g + m, b + m)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -257,6 +323,39 @@ mod tests {
         });
         assert!(light.ink.r < 0.2, "dark text on light glass");
         assert!(same(light.calm, LIGHT_CALM));
+    }
+
+    /// Blue accent to amber must stay vivid on the way: no grey middle.
+    #[test]
+    fn calm_to_warm_blend_stays_saturated() {
+        let colors = ThemeColors::dark(Some(rgba(0x4C, 0xC2, 0xFF, 1.0)));
+        for pct in [60.0, 63.0, 66.0, 70.0, 74.0] {
+            let (_, s, _) = rgb_to_hsl(colors.load_color(pct));
+            assert!(s > 0.6, "{pct}% is washed out (saturation {s:.2})");
+        }
+    }
+
+    #[test]
+    fn hsl_round_trips() {
+        for c in [
+            rgba(0x4C, 0xC2, 0xFF, 1.0),
+            rgba(240, 193, 119, 1.0),
+            rgba(14, 128, 116, 1.0),
+        ] {
+            let (h, s, l) = rgb_to_hsl(c);
+            let (r, g, b) = hsl_to_rgb(h, s, l);
+            assert!((r - c.r).abs() < 1e-4 && (g - c.g).abs() < 1e-4 && (b - c.b).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn ambient_warmth_starts_at_60_and_saturates_at_95() {
+        assert_eq!(ambient_warmth(10.0), 0.0);
+        assert_eq!(ambient_warmth(60.0), 0.0);
+        assert!(ambient_warmth(78.0) > 0.3 && ambient_warmth(78.0) < 0.7);
+        assert_eq!(ambient_warmth(95.0), 1.0);
+        assert_eq!(ambient_warmth(100.0), 1.0);
+        assert_eq!(ambient_warmth(f32::NAN), 0.0);
     }
 
     #[test]

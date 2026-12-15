@@ -58,8 +58,9 @@ use crate::hardware::{CpuMetrics, GpuMetrics, MemoryMetrics};
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
-    self, COMPACT_HEIGHT, PAD_X, ROW_DETAIL_HEIGHT, ROW_GAP, ROW_HEIGHT, SHEEN_DEPTH, TOP_PAD,
-    TRACE_HEIGHT, ThemeColors, WIDGET_WIDTH, WINDOW_CORNER_RADIUS,
+    self, COMPACT_HEIGHT, MINI_COL_GAP, MINI_HEIGHT, MINI_TRACE_HEIGHT, PAD_X, ROW_DETAIL_HEIGHT,
+    ROW_GAP, ROW_HEIGHT, SHEEN_DEPTH, TOP_PAD, TRACE_HEIGHT, ThemeColors, WIDGET_WIDTH,
+    WINDOW_CORNER_RADIUS, ambient_warmth,
 };
 
 /// Headline value shown when its sensor is unavailable. Secondary fields are omitted
@@ -69,6 +70,10 @@ const NO_VALUE: &str = "—";
 const PART_SEPARATOR: &str = "\u{2002}\u{2002}";
 /// Size of the "%" after a numeral: small, so the number carries the row.
 const VALUE_SUFFIX_SIZE: f32 = 13.0;
+/// "%" size after a mini-view numeral.
+const MINI_SUFFIX_SIZE: f32 = 10.5;
+/// Load-tinted fills prepared per theme; the nearest one is used for a trace.
+const TINT_STEPS: usize = 9;
 
 /// Appends `part` to `out`, preceded by a separator when `out` already has content.
 fn push_part(out: &mut String, part: std::fmt::Arguments<'_>) {
@@ -132,7 +137,9 @@ const FIELD_META: usize = 1;
 const FIELD_VALUE: usize = 2;
 const FIELD_DETAIL_LEFT: usize = 3;
 const FIELD_DETAIL_RIGHT: usize = 4;
-const FIELDS_PER_ROW: usize = 5;
+const FIELD_MINI_LABEL: usize = 5;
+const FIELD_MINI_VALUE: usize = 6;
+const FIELDS_PER_ROW: usize = 7;
 const TEXT_SLOT_COUNT: usize = ROW_COUNT * FIELDS_PER_ROW;
 
 const fn row_slot(row: usize, field: usize) -> usize {
@@ -156,8 +163,22 @@ struct Brushes {
     accent: ID2D1SolidColorBrush,
     /// Recolored per draw: details text faded in during the expand animation.
     scratch: ID2D1SolidColorBrush,
-    /// Area under a trace, top (0,0) to baseline (0, TRACE_HEIGHT) in local space.
-    trace_fill: ID2D1LinearGradientBrush,
+    /// Load-tinted areas under traces, (0,0) to (0, TRACE_HEIGHT) in local space, one
+    /// per step along the load scale; see `tint_index`.
+    trace_tints: [ID2D1LinearGradientBrush; TINT_STEPS],
+    /// Warm overlays for ambient warmth, faded in with `SetOpacity`.
+    warm_sheen: ID2D1LinearGradientBrush,
+    warm_edge: ID2D1LinearGradientBrush,
+}
+
+/// Which prepared tint matches a load.
+fn tint_index(pct: f32) -> usize {
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    ((pct / 100.0) * (TINT_STEPS - 1) as f32).round() as usize
 }
 
 struct TextStyles {
@@ -166,6 +187,8 @@ struct TextStyles {
     value: IDWriteTextFormat,
     detail_left: IDWriteTextFormat,
     detail_right: IDWriteTextFormat,
+    mini_label: IDWriteTextFormat,
+    mini_value: IDWriteTextFormat,
     tabular: IDWriteTypography,
 }
 
@@ -181,6 +204,9 @@ struct SparkCache {
     data: [f32; SPARKLINE_CAPACITY],
     count: usize,
     width: f32,
+    height: f32,
+    /// Newest sample's point, for the "now" dot.
+    last: Vector2,
     line: Option<ID2D1PathGeometry>,
     fill: Option<ID2D1PathGeometry>,
 }
@@ -191,6 +217,8 @@ impl Default for SparkCache {
             data: [0.0; SPARKLINE_CAPACITY],
             count: 0,
             width: 0.0,
+            height: 0.0,
+            last: Vector2 { x: 0.0, y: 0.0 },
             line: None,
             fill: None,
         }
@@ -198,8 +226,11 @@ impl Default for SparkCache {
 }
 
 impl SparkCache {
-    fn matches(&self, samples: &[f32], width: f32) -> bool {
-        self.line.is_some() && self.width == width && self.data[..self.count] == *samples
+    fn matches(&self, samples: &[f32], width: f32, height: f32) -> bool {
+        self.line.is_some()
+            && self.width == width
+            && self.height == height
+            && self.data[..self.count] == *samples
     }
 }
 
@@ -390,6 +421,7 @@ impl D2DRenderer {
         acrylic_active: bool,
         paused: bool,
         logical_height: f32,
+        mini: bool,
     ) -> Result<()> {
         unsafe {
             self.d2d_ctx.BeginDraw();
@@ -400,9 +432,15 @@ impl D2DRenderer {
                 a: 0.0,
             }));
 
-            let expand = animator.expand_progress();
-            self.draw_plate(acrylic_active, logical_height);
+            let warmth = ambient_warmth(peak_load(state, animator));
+            self.draw_plate(acrylic_active, logical_height, warmth);
 
+            if mini {
+                self.draw_mini(state, animator, paused)?;
+                return self.present();
+            }
+
+            let expand = animator.expand_progress();
             let step = ROW_HEIGHT + ROW_DETAIL_HEIGHT * expand + ROW_GAP;
             let frame = |row: usize| RowFrame {
                 row,
@@ -410,7 +448,13 @@ impl D2DRenderer {
                 expand,
             };
             self.draw_cpu_row(state, animator, frame(ROW_CPU))?;
-            self.draw_status_dot(frame(ROW_CPU), state.initialized, paused);
+            self.draw_status_dot(
+                row_slot(ROW_CPU, FIELD_LABEL),
+                PAD_X,
+                frame(ROW_CPU).y,
+                state.initialized,
+                paused,
+            );
             self.draw_gpu_row(state, animator, frame(ROW_GPU))?;
             self.draw_ram_row(state, animator, frame(ROW_RAM))?;
             self.draw_expand_handle(
@@ -419,7 +463,12 @@ impl D2DRenderer {
                 animator.widget_hover(),
                 animator.toggle_hover(),
             );
+            self.present()
+        }
+    }
 
+    unsafe fn present(&self) -> Result<()> {
+        unsafe {
             self.d2d_ctx.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
             self.dcomp_device.Commit()?;
@@ -427,9 +476,101 @@ impl D2DRenderer {
         }
     }
 
+    /// Mini view: CPU, GPU and RAM side by side, each a label, a numeral and a short
+    /// trace with its "now" dot.
+    unsafe fn draw_mini(
+        &mut self,
+        state: &MonitorState,
+        animator: &UiAnimator,
+        paused: bool,
+    ) -> Result<()> {
+        let snap = &state.snapshot;
+        let init = state.initialized;
+        let columns = [
+            (
+                ROW_CPU,
+                "CPU",
+                snap.cpu.utilization_pct.map(|_| animator.cpu_pct()),
+                &state.cpu_history,
+            ),
+            (
+                ROW_GPU,
+                "GPU",
+                snap.gpu.utilization_pct.map(|_| animator.gpu_pct()),
+                &state.gpu_history,
+            ),
+            (
+                ROW_RAM,
+                "RAM",
+                snap.memory.utilization_pct.map(|_| animator.ram_pct()),
+                &state.ram_history,
+            ),
+        ];
+        let col_w = (WIDGET_WIDTH - PAD_X * 2.0 - MINI_COL_GAP * 2.0) / 3.0;
+        unsafe {
+            for (i, (row, label, pct, history)) in columns.into_iter().enumerate() {
+                let pct = if init { pct } else { None };
+                let x = PAD_X + i as f32 * (col_w + MINI_COL_GAP);
+                self.draw_text(
+                    row_slot(row, FIELD_MINI_LABEL),
+                    label,
+                    x,
+                    10.0,
+                    40.0,
+                    16.0,
+                    &self.styles.mini_label.clone(),
+                    &self.brushes.mist.clone(),
+                    false,
+                )?;
+
+                self.scratch_str.clear();
+                let brush = match pct {
+                    Some(p) => {
+                        let _ = write!(self.scratch_str, "{:.0}%", p);
+                        self.brushes.ink.clone()
+                    }
+                    None => {
+                        self.scratch_str.push_str(NO_VALUE);
+                        self.brushes.faint.clone()
+                    }
+                };
+                self.draw_scratch_text(
+                    row_slot(row, FIELD_MINI_VALUE),
+                    x + col_w - 60.0,
+                    3.0,
+                    60.0,
+                    28.0,
+                    &self.styles.mini_value.clone(),
+                    &brush,
+                    true,
+                )?;
+
+                let trace_y = MINI_HEIGHT - MINI_TRACE_HEIGHT - 8.0;
+                self.draw_trace_at(
+                    row,
+                    x,
+                    trace_y,
+                    col_w,
+                    MINI_TRACE_HEIGHT,
+                    history,
+                    pct,
+                    false,
+                )?;
+            }
+            self.draw_status_dot(
+                row_slot(ROW_CPU, FIELD_MINI_LABEL),
+                PAD_X,
+                10.0,
+                init,
+                paused,
+            );
+        }
+        Ok(())
+    }
+
     /// Glass plate: tint, a sheen of light across the top, an edge that is brightest
     /// where the light hits, and a faint inner line for the thickness of the glass.
-    unsafe fn draw_plate(&self, acrylic_active: bool, height: f32) {
+    unsafe fn draw_plate(&self, acrylic_active: bool, height: f32, warmth: f32) {
         let rounded = |inset: f32| D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: inset,
@@ -454,16 +595,34 @@ impl D2DRenderer {
                 .DrawRoundedRectangle(&rounded(0.5), &self.brushes.edge, 1.0, None);
             self.d2d_ctx
                 .DrawRoundedRectangle(&rounded(1.5), &self.brushes.inner_edge, 1.0, None);
+
+            // Ambient warmth: under heavy load the light on the glass turns amber.
+            if warmth > 0.01 {
+                self.brushes.warm_sheen.SetOpacity(warmth);
+                self.brushes.warm_edge.SetOpacity(warmth);
+                self.d2d_ctx
+                    .FillRoundedRectangle(&plate, &self.brushes.warm_sheen);
+                self.d2d_ctx.DrawRoundedRectangle(
+                    &rounded(0.5),
+                    &self.brushes.warm_edge,
+                    1.0,
+                    None,
+                );
+            }
         }
     }
 
-    /// Status dot just after the "CPU" label: calm when live, warm when paused, faint
-    /// while the first sample is pending.
-    unsafe fn draw_status_dot(&self, cpu_row: RowFrame, initialized: bool, paused: bool) {
-        let Some(label) = self.text_cache[row_slot(cpu_row.row, FIELD_LABEL)]
-            .layout
-            .as_ref()
-        else {
+    /// Status dot just after the "CPU" label (the label drawn in `label_slot` at
+    /// `x`, `y`): calm when live, warm when paused, faint while the first sample is pending.
+    unsafe fn draw_status_dot(
+        &self,
+        label_slot: usize,
+        x: f32,
+        y: f32,
+        initialized: bool,
+        paused: bool,
+    ) {
+        let Some(label) = self.text_cache[label_slot].layout.as_ref() else {
             return;
         };
         unsafe {
@@ -481,8 +640,8 @@ impl D2DRenderer {
             self.brushes.accent.SetColor(&color);
             let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2 {
-                    x: PAD_X + metrics.left + metrics.width + 7.0,
-                    y: cpu_row.y + metrics.height * 0.5 + 0.5,
+                    x: x + metrics.left + metrics.width + 7.0,
+                    y: y + metrics.height * 0.5 + 0.5,
                 },
                 radiusX: 2.5,
                 radiusY: 2.5,
@@ -743,20 +902,45 @@ impl D2DRenderer {
         }
     }
 
-    /// The row's trace: recent history as a smoothed line over a soft fill, colored by
-    /// current load, on a faint floor line. Geometry lives in local space and is cached
-    /// per row, so moving (expand animation) or recoloring never rebuilds it; only new
-    /// samples do.
+    /// A row's trace in the full views, along the bottom of the row.
     unsafe fn draw_trace(
         &mut self,
         frame: RowFrame,
         history: &RingHistory<SPARKLINE_CAPACITY>,
         pct: Option<f32>,
     ) -> Result<()> {
-        let w = RowFrame::width();
         let h = TRACE_HEIGHT;
-        let x = PAD_X;
         let y = frame.y + ROW_HEIGHT - h - 1.0;
+        unsafe {
+            self.draw_trace_at(
+                frame.row,
+                PAD_X,
+                y,
+                RowFrame::width(),
+                h,
+                history,
+                pct,
+                true,
+            )
+        }
+    }
+
+    /// Recent history as a smoothed line on a faint floor, colored by current load, with
+    /// a glowing dot on the newest sample and (when `filled`) a load-tinted area beneath.
+    /// Geometry lives in local space and is cached per row, so moving or recoloring never
+    /// rebuilds it; only new samples or a new size do.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_trace_at(
+        &mut self,
+        row: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        history: &RingHistory<SPARKLINE_CAPACITY>,
+        pct: Option<f32>,
+        filled: bool,
+    ) -> Result<()> {
         unsafe {
             self.d2d_ctx.DrawLine(
                 Vector2 { x, y: y + h - 0.5 },
@@ -775,12 +959,14 @@ impl D2DRenderer {
             }
 
             let samples = &self.spark_buf[..count];
-            let cache = &mut self.spark_cache[frame.row];
-            if !cache.matches(samples, w) {
-                let (line, fill) = build_trace_geometry(&self.d2d_factory, samples, w, h)?;
+            let cache = &mut self.spark_cache[row];
+            if !cache.matches(samples, w, h) {
+                let (line, fill, last) = build_trace_geometry(&self.d2d_factory, samples, w, h)?;
                 cache.data[..count].copy_from_slice(samples);
                 cache.count = count;
                 cache.width = w;
+                cache.height = h;
+                cache.last = last;
                 cache.line = Some(line);
                 cache.fill = Some(fill);
                 #[cfg(test)]
@@ -788,20 +974,47 @@ impl D2DRenderer {
                     self.stats.sparklines_built += 1;
                 }
             }
-            let cache = &self.spark_cache[frame.row];
+            let cache = &self.spark_cache[row];
             let (Some(line), Some(fill)) = (cache.line.as_ref(), cache.fill.as_ref()) else {
                 return Ok(());
             };
+            let last = cache.last;
 
-            let mut stroke = self.colors.load_color(pct.unwrap_or(0.0));
-            stroke.a = 0.92;
-            self.brushes.accent.SetColor(&stroke);
+            let load = pct.unwrap_or(0.0);
+            let mut color = self.colors.load_color(load);
 
             self.d2d_ctx.SetTransform(&Matrix3x2::translation(x, y));
-            self.d2d_ctx
-                .FillGeometry(fill, &self.brushes.trace_fill, None);
+            if filled {
+                self.d2d_ctx
+                    .FillGeometry(fill, &self.brushes.trace_tints[tint_index(load)], None);
+            }
+            color.a = 0.92;
+            self.brushes.accent.SetColor(&color);
             self.d2d_ctx
                 .DrawGeometry(line, &self.brushes.accent, 1.4, Some(&self.round_stroke));
+
+            // "Now" dot: a soft halo under a solid core on the newest sample.
+            let (core, halo) = if filled { (2.2, 5.0) } else { (1.8, 4.0) };
+            color.a = 0.20;
+            self.brushes.accent.SetColor(&color);
+            self.d2d_ctx.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: last,
+                    radiusX: halo,
+                    radiusY: halo,
+                },
+                &self.brushes.accent,
+            );
+            color.a = 1.0;
+            self.brushes.accent.SetColor(&color);
+            self.d2d_ctx.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: last,
+                    radiusX: core,
+                    radiusY: core,
+                },
+                &self.brushes.accent,
+            );
             self.d2d_ctx.SetTransform(&Matrix3x2::identity());
             Ok(())
         }
@@ -861,12 +1074,19 @@ impl D2DRenderer {
                         },
                     )?;
                 }
-                if slot % FIELDS_PER_ROW == FIELD_VALUE && self.scratch_str.ends_with('%') {
+                let suffix_size = match slot % FIELDS_PER_ROW {
+                    FIELD_VALUE => Some(VALUE_SUFFIX_SIZE),
+                    FIELD_MINI_VALUE => Some(MINI_SUFFIX_SIZE),
+                    _ => None,
+                };
+                if let Some(size) = suffix_size
+                    && self.scratch_str.ends_with('%')
+                {
                     let suffix = DWRITE_TEXT_RANGE {
                         startPosition: len - 1,
                         length: 1,
                     };
-                    layout.SetFontSize(VALUE_SUFFIX_SIZE, suffix)?;
+                    layout.SetFontSize(size, suffix)?;
                     layout.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, suffix)?;
                 }
                 entry.text.clear();
@@ -892,13 +1112,14 @@ impl D2DRenderer {
 }
 
 /// Builds the smoothed stroke and closed area-fill geometries for a trace in local
-/// space: origin at the top-left of a `w` x `h` box, newest sample at the right edge.
+/// space (origin at the top-left of a `w` x `h` box, newest sample at the right edge),
+/// and returns the newest sample's point.
 unsafe fn build_trace_geometry(
     factory: &ID2D1Factory1,
     samples: &[f32],
     w: f32,
     h: f32,
-) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry, Vector2)> {
     unsafe {
         let count = samples.len();
         let step_x = w / (SPARKLINE_CAPACITY - 1) as f32;
@@ -961,7 +1182,7 @@ unsafe fn build_trace_geometry(
         fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         line_sink.Close()?;
         fill_sink.Close()?;
-        Ok((line_geo.into(), fill_geo.into()))
+        Ok((line_geo.into(), fill_geo.into(), last))
     }
 }
 
@@ -1001,6 +1222,49 @@ unsafe fn create_vertical_gradient(
 /// `color` with alpha 0, for gradients that fade out.
 fn clear(color: D2D1_COLOR_F) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a: 0.0, ..color }
+}
+
+fn with_alpha(color: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a, ..color }
+}
+
+/// One load-tinted area fill per step along the load scale, for the current theme.
+unsafe fn create_trace_tints(
+    ctx: &ID2D1DeviceContext,
+    c: &ThemeColors,
+) -> Result<[ID2D1LinearGradientBrush; TINT_STEPS]> {
+    let mut tints = Vec::with_capacity(TINT_STEPS);
+    for i in 0..TINT_STEPS {
+        let pct = 100.0 * i as f32 / (TINT_STEPS - 1) as f32;
+        let color = c.load_color(pct);
+        tints.push(unsafe {
+            create_vertical_gradient(
+                ctx,
+                with_alpha(color, c.trace_tint_alpha),
+                clear(color),
+                TRACE_HEIGHT,
+            )?
+        });
+    }
+    Ok(tints
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exactly TINT_STEPS brushes")))
+}
+
+/// Peak animated load across the metrics that have a value; drives ambient warmth.
+fn peak_load(state: &MonitorState, animator: &UiAnimator) -> f32 {
+    if !state.initialized {
+        return 0.0;
+    }
+    let snap = &state.snapshot;
+    [
+        snap.cpu.utilization_pct.map(|_| animator.cpu_pct()),
+        snap.gpu.utilization_pct.map(|_| animator.gpu_pct()),
+        snap.memory.utilization_pct.map(|_| animator.ram_pct()),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0.0, f32::max)
 }
 
 impl Drop for D2DRenderer {
@@ -1094,11 +1358,18 @@ unsafe fn create_brushes(ctx: &ID2D1DeviceContext, c: &ThemeColors) -> Result<Br
             baseline: solid(&c.baseline)?,
             accent: solid(&c.calm)?,
             scratch: solid(&c.faint)?,
-            trace_fill: create_vertical_gradient(
+            trace_tints: create_trace_tints(ctx, c)?,
+            warm_sheen: create_vertical_gradient(
                 ctx,
-                c.trace_fill_top,
-                clear(c.trace_fill_top),
-                TRACE_HEIGHT,
+                with_alpha(c.warm, c.warmth_alpha),
+                clear(c.warm),
+                SHEEN_DEPTH,
+            )?,
+            warm_edge: create_vertical_gradient(
+                ctx,
+                with_alpha(c.warm, (c.warmth_alpha * 2.5).min(1.0)),
+                clear(c.warm),
+                COMPACT_HEIGHT,
             )?,
         })
     }
@@ -1171,6 +1442,21 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
 
+        let mini_label = make_format(
+            dwrite,
+            text,
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let mini_value = make_format(
+            dwrite,
+            display,
+            20.0,
+            DWRITE_FONT_WEIGHT_LIGHT,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+
         let tabular: IDWriteTypography = dwrite.CreateTypography()?;
         tabular.AddFontFeature(DWRITE_FONT_FEATURE {
             nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -1183,6 +1469,8 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             value,
             detail_left,
             detail_right,
+            mini_label,
+            mini_value,
             tabular,
         })
     }
@@ -1234,6 +1522,7 @@ mod tests {
                     false,
                     false,
                     64.0,
+                    false,
                 )
                 .expect("rebuilt renderer must draw");
 
@@ -1296,14 +1585,14 @@ mod tests {
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
 
-            r.render(&state, &anim, false, false, 292.0)
+            r.render(&state, &anim, false, false, 292.0, false)
                 .expect("first frame");
             assert!(r.stats.text_layouts_built > 0);
             assert_eq!(r.stats.sparklines_built, 3, "one trace per row");
 
             let before = r.stats;
             for _ in 0..5 {
-                r.render(&state, &anim, false, false, 292.0)
+                r.render(&state, &anim, false, false, 292.0, false)
                     .expect("repeat frame");
             }
             assert_eq!(
@@ -1332,7 +1621,8 @@ mod tests {
             let mut built_during_animation = 0;
             let mut t = 0;
             while anim.advance(t) || t == 0 {
-                r.render(&state, &anim, false, false, 292.0).expect("frame");
+                r.render(&state, &anim, false, false, 292.0, false)
+                    .expect("frame");
                 built_during_animation = r.stats.sparklines_built;
                 t += 16;
             }
@@ -1355,7 +1645,7 @@ mod tests {
                 D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let mut state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
-            r.render(&state, &anim, false, false, 292.0)
+            r.render(&state, &anim, false, false, 292.0, false)
                 .expect("first frame");
 
             let gpu_label_layout = r.text_cache[row_slot(ROW_GPU, FIELD_LABEL)].layout.clone();
@@ -1363,7 +1653,7 @@ mod tests {
             let sparks_before = r.stats.sparklines_built;
 
             push_sample(&mut state, 30.0); // Same value: displayed text stays the same.
-            r.render(&state, &anim, false, false, 292.0)
+            r.render(&state, &anim, false, false, 292.0, false)
                 .expect("second frame");
 
             assert_eq!(r.stats.sparklines_built, sparks_before + 3);
@@ -1435,7 +1725,8 @@ mod tests {
             state.update(crate::hardware::HardwareSnapshot::default());
             let anim = settled_animator(&state);
 
-            r.render(&state, &anim, false, false, 292.0).expect("frame");
+            r.render(&state, &anim, false, false, 292.0, false)
+                .expect("frame");
 
             for (slot, cached) in r.text_cache.iter().enumerate() {
                 assert!(
@@ -1499,18 +1790,78 @@ mod tests {
                 D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
-            r.render(&state, &anim, true, false, 250.0)
+            r.render(&state, &anim, true, false, 250.0, false)
                 .expect("dark frame");
             let before = r.stats;
 
             r.set_theme(ThemeColors::light(None)).expect("switch theme");
-            r.render(&state, &anim, true, false, 250.0)
+            r.render(&state, &anim, true, false, 250.0, false)
                 .expect("light frame");
             assert_eq!(
                 r.stats, before,
                 "theme switch must not rebuild text or traces"
             );
             assert_eq!(r.colors, ThemeColors::light(None));
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn tint_index_spans_the_load_scale() {
+        assert_eq!(tint_index(0.0), 0);
+        assert_eq!(tint_index(100.0), TINT_STEPS - 1);
+        assert_eq!(tint_index(50.0), (TINT_STEPS - 1) / 2);
+        assert_eq!(tint_index(f32::NAN), 0);
+        assert_eq!(tint_index(250.0), TINT_STEPS - 1);
+    }
+
+    /// Mini view draws every metric, never "N/A", and caches like the full views.
+    #[test]
+    fn mini_view_draws_and_caches() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let state = state_with_samples(&[10.0, 20.0, 30.0]);
+            let anim = settled_animator(&state);
+
+            r.render(&state, &anim, true, false, MINI_HEIGHT, true)
+                .expect("mini frame");
+            assert_eq!(r.stats.sparklines_built, 3, "one mini trace per metric");
+            for row in [ROW_CPU, ROW_GPU, ROW_RAM] {
+                let value = &r.text_cache[row_slot(row, FIELD_MINI_VALUE)].text;
+                assert_eq!(value, "30%");
+            }
+
+            let before = r.stats;
+            r.render(&state, &anim, true, false, MINI_HEIGHT, true)
+                .expect("repeat mini frame");
+            assert_eq!(r.stats, before, "unchanged mini frames reuse everything");
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Heavy load warms the glass; the frame still creates no new objects.
+    #[test]
+    fn warm_frames_reuse_cached_objects() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let state = state_with_samples(&[90.0, 95.0, 98.0]);
+            let anim = settled_animator(&state);
+            assert!(ambient_warmth(peak_load(&state, &anim)) > 0.9);
+
+            r.render(&state, &anim, true, false, 250.0, false)
+                .expect("warm frame");
+            let before = r.stats;
+            r.render(&state, &anim, true, false, 250.0, false)
+                .expect("repeat warm frame");
+            assert_eq!(r.stats, before);
 
             drop(r);
             let _ = DestroyWindow(hwnd);
