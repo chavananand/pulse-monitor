@@ -58,9 +58,9 @@ use crate::hardware::{CpuMetrics, GpuMetrics, MemoryMetrics};
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
-    self, COMPACT_HEIGHT, MINI_COL_GAP, MINI_HEIGHT, MINI_TRACE_HEIGHT, PAD_X, ROW_DETAIL_HEIGHT,
-    ROW_GAP, ROW_HEIGHT, SHEEN_DEPTH, TOP_PAD, TRACE_HEIGHT, ThemeColors, WIDGET_WIDTH,
-    WINDOW_CORNER_RADIUS, ambient_warmth,
+    self, COMPACT_HEIGHT, HEADER_HEIGHT, MINI_COL_GAP, MINI_HEADER_TOP, MINI_HEIGHT,
+    MINI_STRIP_TOP, MINI_TRACE_HEIGHT, PAD_X, ROW_DETAIL_HEIGHT, ROW_GAP, ROW_HEIGHT, SHEEN_DEPTH,
+    TOP_PAD, TRACE_HEIGHT, ThemeColors, WIDGET_WIDTH, WINDOW_CORNER_RADIUS, ambient_warmth,
 };
 
 /// Headline value shown when its sensor is unavailable. Secondary fields are omitted
@@ -140,7 +140,26 @@ const FIELD_DETAIL_RIGHT: usize = 4;
 const FIELD_MINI_LABEL: usize = 5;
 const FIELD_MINI_VALUE: usize = 6;
 const FIELDS_PER_ROW: usize = 7;
-const TEXT_SLOT_COUNT: usize = ROW_COUNT * FIELDS_PER_ROW;
+const ROW_SLOTS: usize = ROW_COUNT * FIELDS_PER_ROW;
+const SLOT_TIME: usize = ROW_SLOTS;
+const SLOT_DATE: usize = ROW_SLOTS + 1;
+const SLOT_TEMP: usize = ROW_SLOTS + 2;
+const SLOT_CONDITION: usize = ROW_SLOTS + 3;
+const TEXT_SLOT_COUNT: usize = ROW_SLOTS + 4;
+
+/// What the header shows. Strings are prepared by the window when they change (once a
+/// minute for the clock, every 30 minutes for weather), never per frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeaderText<'a> {
+    /// "21:48" or "9:48 PM".
+    pub time: &'a str,
+    /// "Tue 15 Dec".
+    pub date: &'a str,
+    /// "18°"; empty when weather is off or stale.
+    pub temperature: &'a str,
+    /// "Partly cloudy".
+    pub condition: &'a str,
+}
 
 const fn row_slot(row: usize, field: usize) -> usize {
     row * FIELDS_PER_ROW + field
@@ -189,6 +208,10 @@ struct TextStyles {
     detail_right: IDWriteTextFormat,
     mini_label: IDWriteTextFormat,
     mini_value: IDWriteTextFormat,
+    header_time: IDWriteTextFormat,
+    header_date: IDWriteTextFormat,
+    header_temp: IDWriteTextFormat,
+    header_condition: IDWriteTextFormat,
     tabular: IDWriteTypography,
 }
 
@@ -413,6 +436,7 @@ impl D2DRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         state: &MonitorState,
@@ -421,6 +445,7 @@ impl D2DRenderer {
         paused: bool,
         logical_height: f32,
         mini: bool,
+        header: &HeaderText<'_>,
     ) -> Result<()> {
         unsafe {
             self.d2d_ctx.BeginDraw();
@@ -435,16 +460,18 @@ impl D2DRenderer {
             self.draw_plate(acrylic_active, logical_height, warmth);
 
             if mini {
+                self.draw_header(MINI_HEADER_TOP, header)?;
                 self.draw_mini(state, animator, paused)?;
                 return self.present();
             }
+            self.draw_header(TOP_PAD, header)?;
 
             let expand = animator.expand_progress();
             let meta_alpha = animator.widget_hover().max(expand);
             let step = ROW_HEIGHT + ROW_DETAIL_HEIGHT * expand + ROW_GAP;
             let frame = |row: usize| RowFrame {
                 row,
-                y: TOP_PAD + step * row as f32,
+                y: TOP_PAD + HEADER_HEIGHT + step * row as f32,
                 expand,
                 meta_alpha,
             };
@@ -516,7 +543,7 @@ impl D2DRenderer {
                     row_slot(row, FIELD_MINI_LABEL),
                     label,
                     x,
-                    10.0,
+                    MINI_STRIP_TOP + 10.0,
                     40.0,
                     16.0,
                     &self.styles.mini_label.clone(),
@@ -538,7 +565,7 @@ impl D2DRenderer {
                 self.draw_scratch_text(
                     row_slot(row, FIELD_MINI_VALUE),
                     x + col_w - 60.0,
-                    3.0,
+                    MINI_STRIP_TOP + 3.0,
                     60.0,
                     28.0,
                     &self.styles.mini_value.clone(),
@@ -561,7 +588,7 @@ impl D2DRenderer {
             self.draw_status_dot(
                 row_slot(ROW_CPU, FIELD_MINI_LABEL),
                 PAD_X,
-                10.0,
+                MINI_STRIP_TOP + 10.0,
                 init,
                 paused,
             );
@@ -611,6 +638,83 @@ impl D2DRenderer {
                 );
             }
         }
+    }
+
+    /// Header band at `y`: time, then the day in a quieter tone; weather right-aligned
+    /// (temperature, then condition). Every piece is its own cached text slot, so the
+    /// header rebuilds a layout only when the minute or the weather changes.
+    unsafe fn draw_header(&mut self, y: f32, header: &HeaderText<'_>) -> Result<()> {
+        let w = RowFrame::width();
+        unsafe {
+            self.draw_text(
+                SLOT_TIME,
+                header.time,
+                PAD_X,
+                y,
+                110.0,
+                22.0,
+                &self.styles.header_time.clone(),
+                &self.brushes.ink.clone(),
+                true,
+            )?;
+            let time_w = self.text_width(SLOT_TIME);
+            self.draw_text(
+                SLOT_DATE,
+                header.date,
+                PAD_X + time_w + 8.0,
+                y + 3.5,
+                150.0,
+                18.0,
+                &self.styles.header_date.clone(),
+                &self.brushes.mist.clone(),
+                false,
+            )?;
+
+            if header.temperature.is_empty() {
+                return Ok(());
+            }
+            let right = PAD_X + w;
+            self.draw_text(
+                SLOT_CONDITION,
+                header.condition,
+                right - 150.0,
+                y + 3.5,
+                150.0,
+                18.0,
+                &self.styles.header_condition.clone(),
+                &self.brushes.faint.clone(),
+                false,
+            )?;
+            let cond_w = self.text_width(SLOT_CONDITION);
+            let gap = if header.condition.is_empty() {
+                0.0
+            } else {
+                7.0
+            };
+            self.draw_text(
+                SLOT_TEMP,
+                header.temperature,
+                right - cond_w - gap - 70.0,
+                y,
+                70.0,
+                22.0,
+                &self.styles.header_temp.clone(),
+                &self.brushes.ink.clone(),
+                true,
+            )
+        }
+    }
+
+    /// Width of the text last drawn in a slot (0 if none).
+    fn text_width(&self, slot: usize) -> f32 {
+        let Some(layout) = self.text_cache[slot].layout.as_ref() else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return 0.0;
+        }
+        metrics.widthIncludingTrailingWhitespace
     }
 
     /// Status dot just after the "CPU" label (the label drawn in `label_slot` at
@@ -1059,6 +1163,7 @@ impl D2DRenderer {
                     )?;
                 }
                 let suffix_size = match slot % FIELDS_PER_ROW {
+                    _ if slot >= ROW_SLOTS => None,
                     FIELD_VALUE => Some(VALUE_SUFFIX_SIZE),
                     FIELD_MINI_VALUE => Some(MINI_SUFFIX_SIZE),
                     _ => None,
@@ -1440,6 +1545,35 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?;
 
+        let header_time = make_format(
+            dwrite,
+            display,
+            15.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let header_date = make_format(
+            dwrite,
+            text,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let header_temp = make_format(
+            dwrite,
+            display,
+            15.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let header_condition = make_format(
+            dwrite,
+            text,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+
         let tabular: IDWriteTypography = dwrite.CreateTypography()?;
         tabular.AddFontFeature(DWRITE_FONT_FEATURE {
             nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -1454,6 +1588,10 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             detail_right,
             mini_label,
             mini_value,
+            header_time,
+            header_date,
+            header_temp,
+            header_condition,
             tabular,
         })
     }
@@ -1506,6 +1644,7 @@ mod tests {
                     false,
                     64.0,
                     false,
+                    &HeaderText::default(),
                 )
                 .expect("rebuilt renderer must draw");
 
@@ -1568,15 +1707,31 @@ mod tests {
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
 
-            r.render(&state, &anim, false, false, 292.0, false)
-                .expect("first frame");
+            r.render(
+                &state,
+                &anim,
+                false,
+                false,
+                292.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("first frame");
             assert!(r.stats.text_layouts_built > 0);
             assert_eq!(r.stats.sparklines_built, 3, "one trace per row");
 
             let before = r.stats;
             for _ in 0..5 {
-                r.render(&state, &anim, false, false, 292.0, false)
-                    .expect("repeat frame");
+                r.render(
+                    &state,
+                    &anim,
+                    false,
+                    false,
+                    292.0,
+                    false,
+                    &HeaderText::default(),
+                )
+                .expect("repeat frame");
             }
             assert_eq!(
                 r.stats, before,
@@ -1604,8 +1759,16 @@ mod tests {
             let mut built_during_animation = 0;
             let mut t = 0;
             while anim.advance(t) || t == 0 {
-                r.render(&state, &anim, false, false, 292.0, false)
-                    .expect("frame");
+                r.render(
+                    &state,
+                    &anim,
+                    false,
+                    false,
+                    292.0,
+                    false,
+                    &HeaderText::default(),
+                )
+                .expect("frame");
                 built_during_animation = r.stats.sparklines_built;
                 t += 16;
             }
@@ -1628,16 +1791,32 @@ mod tests {
                 D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let mut state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
-            r.render(&state, &anim, false, false, 292.0, false)
-                .expect("first frame");
+            r.render(
+                &state,
+                &anim,
+                false,
+                false,
+                292.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("first frame");
 
             let gpu_label_layout = r.text_cache[row_slot(ROW_GPU, FIELD_LABEL)].layout.clone();
             let cpu_label_layout = r.text_cache[row_slot(ROW_CPU, FIELD_LABEL)].layout.clone();
             let sparks_before = r.stats.sparklines_built;
 
             push_sample(&mut state, 30.0); // Same value: displayed text stays the same.
-            r.render(&state, &anim, false, false, 292.0, false)
-                .expect("second frame");
+            r.render(
+                &state,
+                &anim,
+                false,
+                false,
+                292.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("second frame");
 
             assert_eq!(r.stats.sparklines_built, sparks_before + 3);
             assert_eq!(
@@ -1708,8 +1887,16 @@ mod tests {
             state.update(crate::hardware::HardwareSnapshot::default());
             let anim = settled_animator(&state);
 
-            r.render(&state, &anim, false, false, 292.0, false)
-                .expect("frame");
+            r.render(
+                &state,
+                &anim,
+                false,
+                false,
+                292.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("frame");
 
             for (slot, cached) in r.text_cache.iter().enumerate() {
                 assert!(
@@ -1773,13 +1960,29 @@ mod tests {
                 D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
-            r.render(&state, &anim, true, false, 250.0, false)
-                .expect("dark frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                250.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("dark frame");
             let before = r.stats;
 
             r.set_theme(ThemeColors::light(None)).expect("switch theme");
-            r.render(&state, &anim, true, false, 250.0, false)
-                .expect("light frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                250.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("light frame");
             assert_eq!(
                 r.stats, before,
                 "theme switch must not rebuild text or traces"
@@ -1810,8 +2013,16 @@ mod tests {
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
 
-            r.render(&state, &anim, true, false, MINI_HEIGHT, true)
-                .expect("mini frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                MINI_HEIGHT,
+                true,
+                &HeaderText::default(),
+            )
+            .expect("mini frame");
             assert_eq!(r.stats.sparklines_built, 3, "one mini trace per metric");
             for row in [ROW_CPU, ROW_GPU, ROW_RAM] {
                 let value = &r.text_cache[row_slot(row, FIELD_MINI_VALUE)].text;
@@ -1819,8 +2030,16 @@ mod tests {
             }
 
             let before = r.stats;
-            r.render(&state, &anim, true, false, MINI_HEIGHT, true)
-                .expect("repeat mini frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                MINI_HEIGHT,
+                true,
+                &HeaderText::default(),
+            )
+            .expect("repeat mini frame");
             assert_eq!(r.stats, before, "unchanged mini frames reuse everything");
 
             drop(r);
@@ -1839,11 +2058,27 @@ mod tests {
             let anim = settled_animator(&state);
             assert!(ambient_warmth(peak_load(&state, &anim)) > 0.9);
 
-            r.render(&state, &anim, true, false, 250.0, false)
-                .expect("warm frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                250.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("warm frame");
             let before = r.stats;
-            r.render(&state, &anim, true, false, 250.0, false)
-                .expect("repeat warm frame");
+            r.render(
+                &state,
+                &anim,
+                true,
+                false,
+                250.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("repeat warm frame");
             assert_eq!(r.stats, before);
 
             drop(r);
@@ -1865,8 +2100,16 @@ mod tests {
             compact.set_snapshot(&state.snapshot, 0);
             compact.advance(10_000);
 
-            r.render(&state, &compact, true, false, 196.0, false)
-                .expect("idle frame");
+            r.render(
+                &state,
+                &compact,
+                true,
+                false,
+                196.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("idle frame");
             assert!(
                 r.text_cache[row_slot(ROW_RAM, FIELD_META)].layout.is_none(),
                 "idle compact view draws no meta line"
@@ -1874,13 +2117,75 @@ mod tests {
 
             compact.set_widget_hovered(true, 0);
             compact.advance(10_000);
-            r.render(&state, &compact, true, false, 196.0, false)
-                .expect("hovered frame");
+            r.render(
+                &state,
+                &compact,
+                true,
+                false,
+                196.0,
+                false,
+                &HeaderText::default(),
+            )
+            .expect("hovered frame");
             assert_eq!(
                 r.text_cache[row_slot(ROW_RAM, FIELD_META)].text,
                 "8.0 / 16 GB"
             );
 
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// The header draws time, date and weather, and the clock text is never shrunk
+    /// like a "%" suffix.
+    #[test]
+    fn header_draws_time_date_and_weather() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let state = state_with_samples(&[10.0, 20.0]);
+            let anim = settled_animator(&state);
+            let header = HeaderText {
+                time: "21:48",
+                date: "Tue 15 Dec",
+                temperature: "18°",
+                condition: "Partly cloudy",
+            };
+            r.render(&state, &anim, true, false, 274.0, false, &header)
+                .expect("frame");
+            assert_eq!(r.text_cache[SLOT_TIME].text, "21:48");
+            assert_eq!(r.text_cache[SLOT_DATE].text, "Tue 15 Dec");
+            assert_eq!(r.text_cache[SLOT_TEMP].text, "18°");
+            assert_eq!(r.text_cache[SLOT_CONDITION].text, "Partly cloudy");
+
+            let before = r.stats;
+            r.render(&state, &anim, true, false, 274.0, false, &header)
+                .expect("same minute");
+            assert_eq!(r.stats, before, "an unchanged header rebuilds nothing");
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn weather_hidden_when_unavailable() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let state = state_with_samples(&[10.0]);
+            let anim = settled_animator(&state);
+            let header = HeaderText {
+                time: "21:48",
+                date: "Tue 15 Dec",
+                ..Default::default()
+            };
+            r.render(&state, &anim, true, false, 274.0, false, &header)
+                .expect("frame");
+            assert!(r.text_cache[SLOT_TEMP].layout.is_none());
             drop(r);
             let _ = DestroyWindow(hwnd);
         }

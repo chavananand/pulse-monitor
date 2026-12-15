@@ -68,6 +68,48 @@ impl ViewMode {
     }
 }
 
+/// Unit for the weather temperature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemperatureUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+impl TemperatureUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TemperatureUnit::Celsius => "c",
+            TemperatureUnit::Fahrenheit => "f",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "c" | "celsius" => Some(TemperatureUnit::Celsius),
+            "f" | "fahrenheit" => Some(TemperatureUnit::Fahrenheit),
+            _ => None,
+        }
+    }
+
+    /// Converts from °C, the unit readings are stored in.
+    pub fn convert_celsius(self, celsius: f32) -> f32 {
+        match self {
+            TemperatureUnit::Celsius => celsius,
+            TemperatureUnit::Fahrenheit => celsius * 9.0 / 5.0 + 32.0,
+        }
+    }
+}
+
+/// Where the weather is shown for, chosen by city name in the menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeatherPlace {
+    /// "Pune, Maharashtra, India".
+    pub label: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub poll_interval_ms: u64,
@@ -78,6 +120,9 @@ pub struct AppConfig {
     pub start_with_windows: bool,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
+    /// `None`: weather is off.
+    pub weather: Option<WeatherPlace>,
+    pub temperature_unit: TemperatureUnit,
 }
 
 impl Default for AppConfig {
@@ -91,6 +136,8 @@ impl Default for AppConfig {
             start_with_windows: false,
             window_x: None,
             window_y: None,
+            weather: None,
+            temperature_unit: TemperatureUnit::Celsius,
         }
     }
 }
@@ -156,11 +203,22 @@ impl AppConfig {
             let _ = writeln!(out, "window_x = {x}");
             let _ = writeln!(out, "window_y = {y}");
         }
+        let _ = writeln!(
+            out,
+            "temperature_unit = \"{}\"",
+            cfg.temperature_unit.as_str()
+        );
+        if let Some(place) = &cfg.weather {
+            let _ = writeln!(out, "weather_place = {}", quote(&place.label));
+            let _ = writeln!(out, "weather_latitude = {:.5}", place.latitude);
+            let _ = writeln!(out, "weather_longitude = {:.5}", place.longitude);
+        }
         out
     }
 
     pub fn from_toml_str(input: &str) -> Self {
         let mut cfg = Self::default();
+        let (mut place, mut lat, mut lon) = (None, None, None);
         for raw_line in input.lines() {
             let line = strip_toml_comment(raw_line).trim();
             if line.is_empty() || line.starts_with('[') {
@@ -224,15 +282,75 @@ impl AppConfig {
                         cfg.window_y = Some(v);
                     }
                 }
+                "temperature_unit" => {
+                    if let Some(v) = TemperatureUnit::parse(val) {
+                        cfg.temperature_unit = v;
+                    }
+                }
+                "weather_place" => place = unquote(val),
+                "weather_latitude" => lat = val.parse::<f64>().ok().filter(|v| v.abs() <= 90.0),
+                "weather_longitude" => lon = val.parse::<f64>().ok().filter(|v| v.abs() <= 180.0),
                 _ => {}
             }
+        }
+        if let (Some(label), Some(latitude), Some(longitude)) = (place, lat, lon) {
+            cfg.weather = Some(WeatherPlace {
+                label,
+                latitude,
+                longitude,
+            });
         }
         cfg.sanitized()
     }
 }
 
+/// TOML basic string: quoted, with backslashes and quotes escaped.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Reverses `quote`; `None` if the value isn't a quoted string.
+fn unquote(raw: &str) -> Option<String> {
+    let inner = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(chars.next()?);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Drops a trailing `# comment`, ignoring `#` inside a quoted string.
 fn strip_toml_comment(line: &str) -> &str {
-    line.split('#').next().unwrap_or(line)
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '\\' if in_string => escaped = !escaped,
+            '"' if !escaped => in_string = !in_string,
+            '#' if !in_string => return &line[..i],
+            _ => escaped = false,
+        }
+        if c != '\\' {
+            escaped = false;
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -256,6 +374,12 @@ mod tests {
             start_with_windows: true,
             window_x: Some(1420),
             window_y: Some(-40),
+            weather: Some(WeatherPlace {
+                label: "São Paulo, \"SP\", Brazil #1".into(),
+                latitude: -23.5475,
+                longitude: -46.63611,
+            }),
+            temperature_unit: TemperatureUnit::Fahrenheit,
         };
         let encoded = original.to_toml_string();
         let decoded = AppConfig::from_toml_str(&encoded);
@@ -293,6 +417,8 @@ mod tests {
             start_with_windows: false,
             window_x: Some(300),
             window_y: Some(120),
+            weather: None,
+            temperature_unit: TemperatureUnit::Celsius,
         };
         cfg.save_to(&path).expect("save config");
         let loaded = AppConfig::load_from(&path);
@@ -355,5 +481,17 @@ mod tests {
         let cfg = AppConfig::from_toml_str(raw);
         assert_eq!(cfg.view, ViewMode::Expanded);
         assert_eq!(cfg.layer, WindowLayer::OnTop);
+    }
+
+    #[test]
+    fn incomplete_weather_settings_mean_weather_off() {
+        let cfg = AppConfig::from_toml_str("weather_place = \"Pune\"\nweather_latitude = 18.5\n");
+        assert_eq!(cfg.weather, None);
+    }
+
+    #[test]
+    fn fahrenheit_conversion() {
+        assert_eq!(TemperatureUnit::Fahrenheit.convert_celsius(100.0), 212.0);
+        assert_eq!(TemperatureUnit::Celsius.convert_celsius(18.0), 18.0);
     }
 }

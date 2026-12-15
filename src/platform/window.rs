@@ -21,18 +21,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOWPOS, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDYES, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MESSAGEBOX_STYLE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOWPOS,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::hardware::SystemTelemetrySource;
 use crate::monitoring::poller::TelemetryPoller;
@@ -40,10 +41,12 @@ use crate::monitoring::{MonitorState, TelemetryCache};
 use crate::platform::occlusion::{self, OcclusionHooks, TIMER_OCCLUSION};
 use crate::platform::system_theme::SystemTheme;
 use crate::platform::tray::TrayIcon;
+use crate::platform::weather::{self, WeatherService, condition_text};
 use crate::platform::{acrylic, autostart};
-use crate::settings::{AppConfig, ViewMode, WindowLayer};
+use crate::platform::{city_dialog, clock};
+use crate::settings::{AppConfig, TemperatureUnit, ViewMode, WeatherPlace, WindowLayer};
 use crate::ui::animator::UiAnimator;
-use crate::ui::renderer::D2DRenderer;
+use crate::ui::renderer::{D2DRenderer, HeaderText};
 use crate::ui::theme::{
     self, COMPACT_HEIGHT, EXPANDED_HEIGHT, MINI_HEIGHT, ThemeColors, WIDGET_WIDTH,
 };
@@ -59,6 +62,10 @@ const RECOVER_RETRY_MS: u32 = 1000;
 
 const WM_APP_TELEMETRY: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+/// A new weather reading is available.
+const WM_APP_WEATHER: u32 = WM_APP + 3;
+/// Fires on each minute boundary to update the clock.
+const TIMER_CLOCK: usize = 6;
 
 const MENU_TOGGLE_VISIBILITY: u32 = 1001;
 const MENU_TOGGLE_CLICK_THROUGH: u32 = 1004;
@@ -82,6 +89,10 @@ const MENU_LAYER_ON_TOP: u32 = 1302;
 const MENU_VIEW_MINI: u32 = 1401;
 const MENU_VIEW_COMPACT: u32 = 1402;
 const MENU_VIEW_EXPANDED: u32 = 1403;
+
+const MENU_WEATHER_CITY: u32 = 1501;
+const MENU_UNIT_C: u32 = 1502;
+const MENU_UNIT_F: u32 = 1503;
 
 const OPACITY_PRESETS: &[(u32, f32, PCWSTR)] = &[
     (MENU_OPACITY_100, 1.00, w!("100%")),
@@ -126,6 +137,12 @@ struct WidgetApp {
     manual_pause: bool,
     /// Other windows hide the widget completely: polling and drawing are paused.
     covered: bool,
+    /// Header strings, rebuilt only when the minute or the weather changes.
+    time_text: String,
+    date_text: String,
+    weather_temp: String,
+    weather_condition: &'static str,
+    weather: WeatherService,
     /// Window event hooks that trigger coverage checks; unhooked on drop.
     _occlusion_hooks: OcclusionHooks,
     config: AppConfig,
@@ -262,6 +279,12 @@ impl WidgetApp {
             paused,
             logical_h,
             mini,
+            &HeaderText {
+                time: &self.time_text,
+                date: &self.date_text,
+                temperature: &self.weather_temp,
+                condition: self.weather_condition,
+            },
         )
     }
 
@@ -382,6 +405,60 @@ impl WidgetApp {
         self.manual_pause = !self.manual_pause;
         self.update_poller_state();
         self.render();
+    }
+
+    /// Updates the clock strings and schedules the next tick on the next minute.
+    fn refresh_clock(&mut self) {
+        let now = clock::now();
+        let time = clock::time_text(&now);
+        if time != self.time_text {
+            self.time_text = time;
+            self.date_text = clock::date_text(&now);
+        }
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_CLOCK,
+                clock::ms_until_next_minute(&now),
+                None,
+            );
+        }
+    }
+
+    /// Updates the weather strings from the latest reading (empty when weather is off
+    /// or the last reading is too old to show).
+    fn refresh_weather_text(&mut self) {
+        match self.weather.current() {
+            Some(reading) => {
+                let value = self
+                    .config
+                    .temperature_unit
+                    .convert_celsius(reading.temperature_c);
+                self.weather_temp = format!("{value:.0}°");
+                self.weather_condition = condition_text(reading.code);
+            }
+            None => {
+                self.weather_temp.clear();
+                self.weather_condition = "";
+            }
+        }
+    }
+
+    fn set_temperature_unit(&mut self, unit: TemperatureUnit) {
+        self.config.temperature_unit = unit;
+        self.refresh_weather_text();
+        self.render();
+        self.persist_config();
+    }
+
+    /// Switches the weather to `place`, or turns it off with `None`.
+    fn set_weather_place(&mut self, place: Option<WeatherPlace>) {
+        self.weather
+            .set_location(place.as_ref().map(|p| (p.latitude, p.longitude)));
+        self.config.weather = place;
+        self.refresh_weather_text();
+        self.render();
+        self.persist_config();
     }
 
     /// Sensors are read only while someone can see the result: shown, not paused from
@@ -575,6 +652,13 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
             let _ = PostMessageW(Some(target), WM_APP_TELEMETRY, WPARAM(0), LPARAM(0));
         });
         let cache = poller.cache();
+        let weather = WeatherService::spawn(
+            config.weather.as_ref().map(|p| (p.latitude, p.longitude)),
+            move || {
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                let _ = PostMessageW(Some(target), WM_APP_WEATHER, WPARAM(0), LPARAM(0));
+            },
+        );
 
         let app = Box::new(RefCell::new(WidgetApp {
             hwnd,
@@ -584,6 +668,11 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
             visible: true,
             manual_pause: false,
             covered: false,
+            time_text: String::new(),
+            date_text: String::new(),
+            weather_temp: String::new(),
+            weather_condition: "",
+            weather,
             _occlusion_hooks: occlusion::install_hooks(hwnd),
             config,
             tray,
@@ -612,6 +701,7 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
         {
             let mut borrowed = app.borrow_mut();
             borrowed.update_tray_tooltip();
+            borrowed.refresh_clock();
             borrowed.render();
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -801,6 +891,12 @@ impl WidgetApp {
                     Reply::Default
                 }
 
+                WM_APP_WEATHER => {
+                    self.refresh_weather_text();
+                    self.render();
+                    Reply::Handled(LRESULT(0))
+                }
+
                 WM_APP_TELEMETRY => {
                     self.on_telemetry_ready();
                     Reply::Handled(LRESULT(0))
@@ -832,6 +928,11 @@ impl WidgetApp {
                         self.check_occlusion();
                     } else if wparam.0 == TIMER_OCCLUSION_FALLBACK {
                         self.check_occlusion();
+                    } else if wparam.0 == TIMER_CLOCK {
+                        self.refresh_clock();
+                        // A reading can age out between weather updates.
+                        self.refresh_weather_text();
+                        self.render();
                     }
                     Reply::Handled(LRESULT(0))
                 }
@@ -968,7 +1069,7 @@ impl WidgetApp {
 /// timer and paint messages to `wnd_proc`, so the app must not be borrowed while
 /// it runs: state is read before and the command applied after, each in a short borrow.
 unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
-    let Ok((visible, view, paused, layer, click_through, opacity, interval_ms)) =
+    let Ok((visible, view, paused, layer, click_through, opacity, interval_ms, unit, has_weather)) =
         cell.try_borrow().map(|app| {
             (
                 app.visible,
@@ -978,6 +1079,8 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
                 app.config.click_through,
                 app.config.opacity,
                 app.config.poll_interval_ms,
+                app.config.temperature_unit,
+                app.config.weather.is_some(),
             )
         })
     else {
@@ -1005,6 +1108,14 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
             return;
         };
         let Ok(view_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(layer_menu);
+            let _ = DestroyMenu(interval_menu);
+            let _ = DestroyMenu(opacity_menu);
+            let _ = DestroyMenu(menu);
+            return;
+        };
+        let Ok(unit_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(view_menu);
             let _ = DestroyMenu(layer_menu);
             let _ = DestroyMenu(interval_menu);
             let _ = DestroyMenu(opacity_menu);
@@ -1072,6 +1183,27 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let city_label = if has_weather {
+            w!("Weather City…")
+        } else {
+            w!("Show Weather…")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_WEATHER_CITY as usize, city_label);
+        let _ = AppendMenuW(
+            unit_menu,
+            check(unit == TemperatureUnit::Celsius),
+            MENU_UNIT_C as usize,
+            w!("Celsius (°C)"),
+        );
+        let _ = AppendMenuW(
+            unit_menu,
+            check(unit == TemperatureUnit::Fahrenheit),
+            MENU_UNIT_F as usize,
+            w!("Fahrenheit (°F)"),
+        );
+        let _ = AppendMenuW(menu, MF_POPUP, unit_menu.0 as usize, w!("Temperature Unit"));
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             check(autostart_on),
@@ -1100,7 +1232,7 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         );
         // Per Win32 TrackPopupMenu guidance, post WM_NULL so clicking outside dismisses cleanly.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        // DestroyMenu recursively frees submenus (view, layer, opacity, interval).
+        // DestroyMenu recursively frees submenus (view, layer, opacity, interval, unit).
         let _ = DestroyMenu(menu);
         cmd.0 as u32
     };
@@ -1109,6 +1241,10 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+        return;
+    }
+    if cmd == MENU_WEATHER_CITY {
+        unsafe { choose_weather_city(hwnd, cell) };
         return;
     }
 
@@ -1126,6 +1262,8 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         MENU_TOGGLE_CLICK_THROUGH => app.toggle_click_through(),
         MENU_TOGGLE_AUTOSTART => app.toggle_autostart(),
         MENU_TOGGLE_PAUSE => app.toggle_manual_pause(),
+        MENU_UNIT_C => app.set_temperature_unit(TemperatureUnit::Celsius),
+        MENU_UNIT_F => app.set_temperature_unit(TemperatureUnit::Fahrenheit),
         _ => {
             if let Some(&(_, preset, _)) = OPACITY_PRESETS.iter().find(|&&(id, _, _)| id == cmd) {
                 app.set_opacity(preset);
@@ -1135,6 +1273,85 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
                 app.set_poll_interval(preset_ms);
             }
         }
+    }
+}
+
+/// Asks for a city, looks it up and confirms the match before switching the weather to
+/// it. An empty entry turns weather off. Runs without borrowing the app: the prompt and
+/// message boxes pump messages that reach `wnd_proc`.
+unsafe fn choose_weather_city(hwnd: HWND, cell: &RefCell<WidgetApp>) {
+    let current = cell
+        .try_borrow()
+        .ok()
+        .and_then(|app| app.config.weather.as_ref().map(|p| p.label.clone()))
+        .unwrap_or_default();
+    let Some(entered) = city_dialog::prompt_city(hwnd, &current) else {
+        return; // Cancelled.
+    };
+    let entered = entered.trim();
+    if entered.is_empty() {
+        if let Ok(mut app) = cell.try_borrow_mut() {
+            app.set_weather_place(None);
+        }
+        return;
+    }
+    // Typing the same place again just keeps it.
+    if entered == current {
+        return;
+    }
+
+    let place = match weather::find_place(entered) {
+        Ok(Some(place)) => place,
+        Ok(None) => {
+            notify(
+                hwnd,
+                &format!(
+                    "No city called \"{entered}\" was found. Check the spelling and try again."
+                ),
+                MB_ICONINFORMATION,
+            );
+            return;
+        }
+        Err(err) => {
+            notify(
+                hwnd,
+                &format!(
+                    "Couldn't look up the city: {err}\n\nCheck your internet connection and try again."
+                ),
+                MB_ICONERROR,
+            );
+            return;
+        }
+    };
+    let question = format!("Show weather for {}?", place.label);
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(question),
+            w!("Pulse Monitor"),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    if let Ok(mut app) = cell.try_borrow_mut() {
+        app.set_weather_place(Some(WeatherPlace {
+            label: place.label,
+            latitude: place.latitude,
+            longitude: place.longitude,
+        }));
+    }
+}
+
+fn notify(hwnd: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            w!("Pulse Monitor"),
+            MB_OK | icon,
+        );
     }
 }
 

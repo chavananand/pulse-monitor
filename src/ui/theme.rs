@@ -14,8 +14,10 @@ pub const WIDGET_WIDTH: f32 = 300.0;
 pub const PAD_X: f32 = 16.0;
 pub const WINDOW_CORNER_RADIUS: f32 = 8.0;
 
-/// Space above the first row.
-pub const TOP_PAD: f32 = 14.0;
+/// Space above the header.
+pub const TOP_PAD: f32 = 12.0;
+/// Header band: time and day on the left, weather on the right.
+pub const HEADER_HEIGHT: f32 = 26.0;
 /// One metric row in compact view: label, numeral, meta line and trace.
 pub const ROW_HEIGHT: f32 = 50.0;
 /// Extra height per row in expanded view, for the details line.
@@ -28,12 +30,15 @@ pub const TRACE_HEIGHT: f32 = 16.0;
 /// Depth of the light sheen at the top of the plate.
 pub const SHEEN_DEPTH: f32 = 64.0;
 
-/// Mini view: one strip with three columns.
-pub const MINI_HEIGHT: f32 = 48.0;
+/// Mini view: the header, then one strip with three columns.
+pub const MINI_HEADER_TOP: f32 = 8.0;
+pub const MINI_STRIP_TOP: f32 = 28.0;
+pub const MINI_HEIGHT: f32 = MINI_STRIP_TOP + 48.0;
 pub const MINI_COL_GAP: f32 = 14.0;
 pub const MINI_TRACE_HEIGHT: f32 = 9.0;
 
-pub const COMPACT_HEIGHT: f32 = TOP_PAD + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
+pub const COMPACT_HEIGHT: f32 =
+    TOP_PAD + HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
 pub const EXPANDED_HEIGHT: f32 = COMPACT_HEIGHT + 3.0 * ROW_DETAIL_HEIGHT;
 
 pub const TOGGLE_WIDTH: f32 = 30.0;
@@ -360,8 +365,9 @@ mod tests {
 
     #[test]
     fn heights_fit_rows_and_handle_sits_in_bottom_pad() {
-        assert_eq!(COMPACT_HEIGHT, 196.0);
-        assert_eq!(EXPANDED_HEIGHT, 250.0);
+        assert_eq!(COMPACT_HEIGHT, 220.0);
+        assert_eq!(EXPANDED_HEIGHT, 274.0);
+        assert_eq!(MINI_HEIGHT, 76.0);
         let r = toggle_button_rect(COMPACT_HEIGHT);
         assert!(r.top >= COMPACT_HEIGHT - BOTTOM_PAD && r.bottom <= COMPACT_HEIGHT);
         assert!(((r.left + r.right) * 0.5 - WIDGET_WIDTH * 0.5).abs() < 0.01);
