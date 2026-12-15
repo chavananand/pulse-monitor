@@ -397,8 +397,13 @@ mod tests {
     #[test]
     #[ignore]
     fn live_open_meteo_round_trip() {
-        let place = find_place("London").expect("lookup works").expect("London exists");
-        println!("place: {} ({:.3}, {:.3})", place.label, place.latitude, place.longitude);
+        let place = find_place("London")
+            .expect("lookup works")
+            .expect("London exists");
+        println!(
+            "place: {} ({:.3}, {:.3})",
+            place.label, place.latitude, place.longitude
+        );
         let reading = fetch_current(place.latitude, place.longitude).expect("forecast works");
         println!(
             "now: {:.1} °C, code {} ({})",
@@ -409,4 +414,3 @@ mod tests {
         assert!((-60.0..60.0).contains(&reading.temperature_c));
     }
 }
-

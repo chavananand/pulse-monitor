@@ -259,9 +259,12 @@ mod tests {
                     let _ = PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             });
-            assert_eq!(prompt_city(owner, "London"), None, "closing the prompt cancels");
+            assert_eq!(
+                prompt_city(owner, "London"),
+                None,
+                "closing the prompt cancels"
+            );
             let _ = DestroyWindow(owner);
         }
     }
 }
-
