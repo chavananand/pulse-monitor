@@ -6,16 +6,15 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap desktop rescap">
 
-  <!-- Replace Name and Publisher with values from Microsoft Partner Center before Store upload -->
   <Identity
-    Name="PulseMonitor.DesktopWidget"
-    Publisher="CN=REPLACE-WITH-PARTNER-CENTER-PUBLISHER"
+    Name="AnandChavan.PulseMonitorWidget"
+    Publisher="CN=DD168725-EFBB-4B42-8D93-693D4DE1F71A"
     Version="0.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Pulse Monitor</DisplayName>
-    <PublisherDisplayName>Anand</PublisherDisplayName>
+    <DisplayName>Pulse Monitor Widget</DisplayName>
+    <PublisherDisplayName>Anand Chavan</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
@@ -33,7 +32,7 @@
       Executable="pulse-monitor.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Pulse Monitor"
+        DisplayName="Pulse Monitor Widget"
         Description="Minimal, low-overhead Windows 11 desktop performance monitor for CPU, GPU, RAM, clock, and weather."
         BackgroundColor="#111318"
         Square150x150Logo="Assets\Square150x150Logo.png"
