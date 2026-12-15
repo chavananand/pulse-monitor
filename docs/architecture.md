@@ -6,7 +6,8 @@
 | :--- | :--- | :--- |
 | **GUI & Windowing** | Native Win32 + Direct2D + DirectWrite (`windows`) | ~5–12 MB RAM, ~1–3 MB binary, 0% idle CPU (`GetMessageW`), native Win11 Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE`), `WS_EX_NOACTIVATE`, and clean `WS_EX_TRANSPARENT` click-through. |
 | **CPU Utilization & Clock** | `GetSystemTimes` + PDH `% Processor Performance` | Avoids `CallNtPowerInformation` base-clock pinning on Windows 11 HWP/CPPC processors; accurately captures Turbo Boost. |
-| **CPU Temp & Package Power** | Driverless user-mode default (`N/A` if ACPI WMI absent) + optional PawnIO provider (Stage 3) | WinRing0 is blocked by Windows Defender / HVCI. Pure user-mode cannot read MSRs directly; PawnIO can be enabled optionally without compromising default safety. |
+| **CPU Package Power** | PDH `Energy Meter` counters (Intel RAPL via the Windows Energy Metering Interface), averaged per poll from cumulative energy; `N/A` if absent | Windows publishes RAPL energy to user mode: no driver, no admin. The ACPI thermal zone is not used: it reports a firmware placeholder, not the CPU. |
+| **CPU Temperature** | `N/A` by default + optional PawnIO provider (future) | Die temperature lives in MSRs, readable only from kernel mode. WinRing0 is blocked by Windows Defender / HVCI, and admin rights alone do not help; PawnIO can be enabled optionally without compromising default safety. |
 | **GPU Telemetry** | `nvml-wrapper` (NVIDIA), ADLX + D3DKMT fallback (AMD / DXGI) | Dynamic DLL loading (`nvml.dll` / `amdadlx64.dll`) with zero driver installation and universal fallback. |
 | **Memory** | `GlobalMemoryStatusEx` | Single fast Win32 syscall with negligible overhead. |
 | **Settings** | TOML file (`serde` + `toml`) | Simple human-readable config in `%LOCALAPPDATA%\pulse-monitor\config.toml`. |

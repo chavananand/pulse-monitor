@@ -3,6 +3,7 @@
 //! Kept strictly independent of UI and Windows shell integrations.
 
 pub mod cpu;
+pub mod cpu_power;
 pub mod gpu;
 pub mod gpu_amd;
 pub mod gpu_nvidia;

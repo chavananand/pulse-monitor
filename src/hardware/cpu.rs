@@ -2,7 +2,8 @@
 //! - Model name via Registry (`ProcessorNameString`)
 //! - Overall utilization via `GetSystemTimes` differential
 //! - Active boost clock via reused PDH `\Processor Information(_Total)\% Processor Performance`
-//! - Optional temperature/power hook (returns `None` in pure driverless user-mode)
+//! - Package power via the Windows Energy Meter counters when available (`cpu_power`)
+//! - Optional temperature hook (returns `None` in pure driverless user-mode)
 
 use std::sync::Arc;
 
@@ -23,10 +24,15 @@ use windows::Win32::System::Threading::GetSystemTimes;
 use windows::core::{PCWSTR, w};
 
 use super::CpuMetrics;
+use super::cpu_power::EnergyMeterPowerProvider;
 
 /// Optional supplemental provider for CPU temperature and package power (e.g., future PawnIO).
 pub trait CpuSupplementalProvider: Send {
+    /// Returns `(temperature_c, power_watts)`.
     fn sample(&mut self) -> (Option<f32>, Option<f32>);
+
+    /// Discards differential baselines after a pause, like the CPU time counters.
+    fn reset_baseline(&mut self) {}
 }
 
 #[derive(Debug, Default)]
@@ -168,7 +174,12 @@ pub struct CpuCollector {
 
 impl CpuCollector {
     pub fn new() -> Self {
-        Self::with_supplemental(Box::new(UnavailableSupplementalProvider))
+        let supplemental: Box<dyn CpuSupplementalProvider> =
+            match EnergyMeterPowerProvider::try_new() {
+                Some(power) => Box::new(power),
+                None => Box::new(UnavailableSupplementalProvider),
+            };
+        Self::with_supplemental(supplemental)
     }
 
     pub fn with_supplemental(supplemental: Box<dyn CpuSupplementalProvider>) -> Self {
@@ -191,6 +202,7 @@ impl CpuCollector {
         if let Some(pdh) = self.pdh_perf.as_mut() {
             pdh.reprime();
         }
+        self.supplemental.reset_baseline();
     }
 
     pub fn sample(&mut self) -> CpuMetrics {
@@ -428,7 +440,12 @@ mod tests {
             "CPU clock should be reported via PDH"
         );
         assert_eq!(m.temperature_c, None);
-        assert_eq!(m.power_watts, None);
+        if let Some(watts) = m.power_watts {
+            assert!(
+                (0.5..500.0).contains(&watts),
+                "implausible package power {watts} W"
+            );
+        }
     }
 
     struct PartialSupplemental;
