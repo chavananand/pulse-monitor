@@ -266,8 +266,9 @@ mod tests {
     #[test]
     #[ignore]
     fn engine_sample_cost() {
-        let luid = crate::hardware::gpu_amd::find_adapter_luid(crate::hardware::gpu_amd::VENDOR_NVIDIA)
-            .expect("NVIDIA adapter");
+        let luid =
+            crate::hardware::gpu_amd::find_adapter_luid(crate::hardware::gpu_amd::VENDOR_NVIDIA)
+                .expect("NVIDIA adapter");
         let mut counter = GpuEngineCounter::open(luid).expect("counter");
         std::thread::sleep(std::time::Duration::from_millis(300));
         let mut times = Vec::new();
