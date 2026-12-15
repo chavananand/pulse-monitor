@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -220,7 +221,9 @@ pub struct D2DRenderer {
     swap_chain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
     dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    dcomp_visual: IDCompositionVisual,
+    opacity_effect: IDCompositionEffectGroup,
+    last_opacity: f32,
     round_stroke: ID2D1StrokeStyle,
     brushes: Brushes,
     styles: TextStyles,
@@ -271,6 +274,9 @@ impl D2DRenderer {
             let swap_chain =
                 dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
             dcomp_visual.SetContent(&swap_chain)?;
+            let opacity_effect = dcomp_device.CreateEffectGroup()?;
+            opacity_effect.SetOpacity2(1.0)?;
+            dcomp_visual.SetEffect(&opacity_effect)?;
             dcomp_target.SetRoot(&dcomp_visual)?;
             dcomp_device.Commit()?;
 
@@ -295,7 +301,9 @@ impl D2DRenderer {
                 swap_chain,
                 dcomp_device,
                 dcomp_target,
-                _dcomp_visual: dcomp_visual,
+                dcomp_visual,
+                opacity_effect,
+                last_opacity: 1.0,
                 round_stroke,
                 brushes,
                 styles,
@@ -308,6 +316,19 @@ impl D2DRenderer {
                 stats: RenderStats::default(),
             })
         }
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) -> Result<()> {
+        let clamped = opacity.clamp(0.45, 1.0);
+        if (clamped - self.last_opacity).abs() < 0.001 {
+            return Ok(());
+        }
+        unsafe {
+            self.opacity_effect.SetOpacity2(clamped)?;
+            self.dcomp_device.Commit()?;
+        }
+        self.last_opacity = clamped;
+        Ok(())
     }
 
     pub fn resize(&self, phys_w: u32, phys_h: u32, dpi: f32) -> Result<()> {
@@ -1292,6 +1313,7 @@ impl Drop for D2DRenderer {
         // Errors are ignored: after device loss these calls may fail harmlessly.
         unsafe {
             self.d2d_ctx.SetTarget(None);
+            let _ = self.dcomp_visual.SetEffect(None);
             let _ = self.dcomp_target.SetRoot(None);
             let _ = self.dcomp_device.Commit();
         }

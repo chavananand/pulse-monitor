@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -18,22 +19,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
+    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::hardware::SystemTelemetrySource;
 use crate::monitoring::poller::TelemetryPoller;
 use crate::monitoring::{MonitorState, TelemetryCache};
-use crate::platform::acrylic;
+use crate::platform::tray::TrayIcon;
+use crate::platform::{acrylic, autostart};
 use crate::settings::AppConfig;
 use crate::ui::animator::UiAnimator;
 use crate::ui::renderer::D2DRenderer;
@@ -44,17 +48,51 @@ const TIMER_RECOVER: usize = 3;
 const ANIM_FRAME_MS: u32 = 16;
 /// Retry interval for rebuilding the renderer while the GPU driver is still resetting.
 const RECOVER_RETRY_MS: u32 = 1000;
-const WM_APP_TELEMETRY: u32 = WM_APP + 1;
 
-const MENU_TOGGLE_VIEW: u32 = 1001;
-const MENU_TOGGLE_PAUSE: u32 = 1002;
-const MENU_EXIT: u32 = 1003;
+const WM_APP_TELEMETRY: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+
+const MENU_TOGGLE_VISIBILITY: u32 = 1001;
+const MENU_TOGGLE_VIEW: u32 = 1002;
+const MENU_TOGGLE_TOP: u32 = 1003;
+const MENU_TOGGLE_CLICK_THROUGH: u32 = 1004;
+const MENU_TOGGLE_AUTOSTART: u32 = 1005;
+const MENU_TOGGLE_PAUSE: u32 = 1006;
+const MENU_EXIT: u32 = 1007;
+
+const MENU_OPACITY_100: u32 = 1101;
+const MENU_OPACITY_92: u32 = 1102;
+const MENU_OPACITY_80: u32 = 1103;
+const MENU_OPACITY_65: u32 = 1104;
+const MENU_OPACITY_50: u32 = 1105;
+
+const MENU_INTERVAL_1000: u32 = 1201;
+const MENU_INTERVAL_1500: u32 = 1202;
+const MENU_INTERVAL_2000: u32 = 1203;
+
+const OPACITY_PRESETS: &[(u32, f32, PCWSTR)] = &[
+    (MENU_OPACITY_100, 1.00, w!("100%")),
+    (MENU_OPACITY_92, 0.92, w!("92%")),
+    (MENU_OPACITY_80, 0.80, w!("80%")),
+    (MENU_OPACITY_65, 0.65, w!("65%")),
+    (MENU_OPACITY_50, 0.50, w!("50%")),
+];
+
+const INTERVAL_PRESETS: &[(u32, u64, PCWSTR)] = &[
+    (MENU_INTERVAL_1000, 1000, w!("1.0 s")),
+    (MENU_INTERVAL_1500, 1500, w!("1.5 s")),
+    (MENU_INTERVAL_2000, 2000, w!("2.0 s")),
+];
 
 struct WidgetApp {
     hwnd: HWND,
     dpi: f32,
     acrylic_active: bool,
-    expanded: bool,
+    visible: bool,
+    manual_pause: bool,
+    config: AppConfig,
+    tray: TrayIcon,
+    taskbar_created_msg: u32,
     cache: TelemetryCache,
     poller: Option<TelemetryPoller>,
     monitor: MonitorState,
@@ -135,6 +173,9 @@ impl WidgetApp {
     /// sleep/resume, RDP). On failure the renderer is rebuilt once immediately;
     /// if that also fails, rebuilding is retried on a slow timer, never per frame.
     fn render(&mut self) {
+        if !self.visible {
+            return;
+        }
         if self.renderer.is_none() {
             if self.recover_timer_running {
                 return; // Waiting for the retry timer.
@@ -178,7 +219,8 @@ impl WidgetApp {
         self.renderer = None;
         let (phys_w, phys_h) = self.current_phys_size();
         match D2DRenderer::new(self.hwnd, phys_w, phys_h, self.dpi) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                let _ = renderer.set_opacity(self.config.opacity);
                 self.renderer = Some(renderer);
                 self.last_phys_w = phys_w;
                 self.last_phys_h = phys_h;
@@ -225,7 +267,32 @@ impl WidgetApp {
         }
     }
 
+    fn persist_config(&self) {
+        let _ = self.config.save();
+    }
+
+    fn save_current_position(&mut self) {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_ok() {
+            self.config.window_x = Some(rect.left);
+            self.config.window_y = Some(rect.top);
+            self.persist_config();
+        }
+    }
+
+    fn update_tray_tooltip(&self) {
+        let tip = match (self.visible, self.config.click_through) {
+            (false, _) => "Pulse Monitor (Hidden)",
+            (true, true) => "Pulse Monitor (Click-Through)",
+            (true, false) => "Pulse Monitor",
+        };
+        self.tray.update_tooltip(tip);
+    }
+
     fn on_telemetry_ready(&mut self) {
+        if !self.visible {
+            return;
+        }
         // Clone state under brief mutex lock, then release before animating/rendering.
         let latest = self.cache.snapshot_clone();
         self.monitor = latest;
@@ -241,25 +308,88 @@ impl WidgetApp {
 
     fn toggle_expanded(&mut self) {
         let now = self.now_ms();
-        self.expanded = !self.expanded;
-        self.animator.set_expanded(self.expanded, now);
+        self.config.compact_view = !self.config.compact_view;
+        let expanded = !self.config.compact_view;
+        self.animator.set_expanded(expanded, now);
         self.ensure_anim_timer();
         self.render();
+        self.persist_config();
     }
 
-    fn toggle_paused(&mut self) {
+    fn toggle_manual_pause(&mut self) {
+        self.manual_pause = !self.manual_pause;
         if let Some(poller) = self.poller.as_ref() {
-            if poller.is_paused() {
-                poller.resume();
-            } else {
+            if self.manual_pause {
                 poller.pause();
+            } else if self.visible {
+                poller.resume();
             }
         }
         self.render();
     }
+
+    fn toggle_visibility(&mut self) {
+        self.visible = !self.visible;
+        unsafe {
+            if self.visible {
+                if !self.manual_pause
+                    && let Some(poller) = self.poller.as_ref()
+                {
+                    poller.resume();
+                }
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.render();
+            } else {
+                self.stop_anim_timer();
+                if let Some(poller) = self.poller.as_ref() {
+                    poller.pause();
+                }
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.update_tray_tooltip();
+    }
+
+    fn toggle_always_on_top(&mut self) {
+        self.config.always_on_top = !self.config.always_on_top;
+        apply_always_on_top(self.hwnd, self.config.always_on_top);
+        self.persist_config();
+    }
+
+    fn toggle_click_through(&mut self) {
+        self.config.click_through = !self.config.click_through;
+        apply_click_through(self.hwnd, self.config.click_through);
+        self.update_tray_tooltip();
+        self.persist_config();
+    }
+
+    fn set_opacity(&mut self, opacity: f32) {
+        self.config.opacity = opacity.clamp(0.45, 1.0);
+        if let Some(renderer) = self.renderer.as_mut() {
+            let _ = renderer.set_opacity(self.config.opacity);
+        }
+        self.persist_config();
+    }
+
+    fn set_poll_interval(&mut self, interval_ms: u64) {
+        self.config.poll_interval_ms = interval_ms;
+        if let Some(poller) = self.poller.as_ref() {
+            poller.set_interval(Duration::from_millis(interval_ms));
+        }
+        self.persist_config();
+    }
+
+    fn toggle_autostart(&mut self) {
+        let target = !autostart::is_enabled();
+        if autostart::set_enabled(target).is_ok() {
+            self.config.start_with_windows = target;
+            self.persist_config();
+        }
+    }
 }
 
 pub fn run(config: AppConfig) -> Result<()> {
+    let config = config.sanitized();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -285,10 +415,16 @@ pub fn run(config: AppConfig) -> Result<()> {
         };
         let init_w = (WIDGET_WIDTH * sys_dpi / 96.0).round() as i32;
         let init_h = (initial_logical_h * sys_dpi / 96.0).round() as i32;
-        let (init_x, init_y) = default_top_right_position(init_w, sys_dpi);
+        let (init_x, init_y) = resolve_initial_position(&config, init_w, init_h, sys_dpi);
 
-        let ex_style =
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+        if config.always_on_top {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        if config.click_through {
+            ex_style |= WS_EX_TRANSPARENT;
+        }
+
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
@@ -308,10 +444,15 @@ pub fn run(config: AppConfig) -> Result<()> {
         let phys_w = (WIDGET_WIDTH * dpi / 96.0).round().max(1.0) as u32;
         let phys_h = (initial_logical_h * dpi / 96.0).round().max(1.0) as u32;
         if phys_w as i32 != init_w || phys_h as i32 != init_h {
-            let (nx, ny) = default_top_right_position(phys_w as i32, dpi);
+            let (nx, ny) = resolve_initial_position(&config, phys_w as i32, phys_h as i32, dpi);
+            let z_order = if config.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(z_order),
                 nx,
                 ny,
                 phys_w as i32,
@@ -321,7 +462,11 @@ pub fn run(config: AppConfig) -> Result<()> {
         }
 
         let acrylic_active = acrylic::configure_backdrop(hwnd);
-        let renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
+        let mut renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
+        let _ = renderer.set_opacity(config.opacity);
+
+        let tray = TrayIcon::new(hwnd, WM_APP_TRAY, "Pulse Monitor");
+        let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let hwnd_raw = hwnd.0 as usize;
         let poll_interval = Duration::from_millis(config.poll_interval_ms);
@@ -335,7 +480,11 @@ pub fn run(config: AppConfig) -> Result<()> {
             hwnd,
             dpi,
             acrylic_active,
-            expanded,
+            visible: true,
+            manual_pause: false,
+            config,
+            tray,
+            taskbar_created_msg,
             cache,
             poller: Some(poller),
             monitor: MonitorState::default(),
@@ -357,8 +506,11 @@ pub fn run(config: AppConfig) -> Result<()> {
         // `WM_DESTROY` clears it. The box outlives every `wnd_proc` call.
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *app as isize);
 
-        // Render subtle loading state immediately while background thread initializes sensors.
-        app.borrow_mut().render();
+        {
+            let mut borrowed = app.borrow_mut();
+            borrowed.update_tray_tooltip();
+            borrowed.render();
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg = MSG::default();
@@ -370,10 +522,78 @@ pub fn run(config: AppConfig) -> Result<()> {
 
         // If the loop ended without WM_DESTROY, detach before the app is dropped.
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        // Dropping the app stops the poller (joins its thread) and releases the renderer.
+        // Dropping the app stops the poller (joins its thread), removes the tray icon, and releases the renderer.
         drop(app);
         Ok(())
     }
+}
+
+fn apply_always_on_top(hwnd: HWND, always_on_top: bool) {
+    let z = if always_on_top {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(z),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn apply_click_through(hwnd: HWND, click_through: bool) {
+    unsafe {
+        let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        if click_through {
+            style |= flag;
+        } else {
+            style &= !flag;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+unsafe fn resolve_initial_position(
+    config: &AppConfig,
+    win_w: i32,
+    win_h: i32,
+    dpi: f32,
+) -> (i32, i32) {
+    unsafe {
+        if let (Some(x), Some(y)) = (config.window_x, config.window_y) {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return clamp_to_work_area(x, y, win_w, win_h, info.rcWork);
+            }
+        }
+        default_top_right_position(win_w, dpi)
+    }
+}
+
+fn clamp_to_work_area(x: i32, y: i32, win_w: i32, win_h: i32, work: RECT) -> (i32, i32) {
+    let max_x = (work.right - win_w).max(work.left);
+    let max_y = (work.bottom - win_h).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
 }
 
 unsafe fn default_top_right_position(win_w: i32, dpi: f32) -> (i32, i32) {
@@ -419,6 +639,12 @@ impl WidgetApp {
     /// `DefWindowProcW`.
     unsafe fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Reply {
         unsafe {
+            if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
+                self.tray.add("Pulse Monitor");
+                self.update_tray_tooltip();
+                return Reply::Handled(LRESULT(0));
+            }
+
             match msg {
                 WM_PAINT => {
                     self.render();
@@ -427,6 +653,14 @@ impl WidgetApp {
 
                 WM_APP_TELEMETRY => {
                     self.on_telemetry_ready();
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_APP_TRAY => {
+                    let event = (lparam.0 & 0xFFFF) as u32;
+                    if event == WM_LBUTTONUP {
+                        self.toggle_visibility();
+                    }
                     Reply::Handled(LRESULT(0))
                 }
 
@@ -517,6 +751,7 @@ impl WidgetApp {
                     if self.dragging {
                         self.dragging = false;
                         let _ = ReleaseCapture();
+                        self.save_current_position();
                     } else if self.pending_toggle_click {
                         self.pending_toggle_click = false;
                         let _ = ReleaseCapture();
@@ -566,21 +801,93 @@ impl WidgetApp {
 /// timer and paint messages to `wnd_proc`, so the app must not be borrowed while
 /// it runs: state is read before and the command applied after, each in a short borrow.
 unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
-    let Ok((expanded, paused)) = cell.try_borrow().map(|app| (app.expanded, app.is_paused()))
+    let Ok((visible, expanded, paused, always_on_top, click_through, opacity, interval_ms)) =
+        cell.try_borrow().map(|app| {
+            (
+                app.visible,
+                !app.config.compact_view,
+                app.manual_pause,
+                app.config.always_on_top,
+                app.config.click_through,
+                app.config.opacity,
+                app.config.poll_interval_ms,
+            )
+        })
     else {
         return;
     };
+    let autostart_on = autostart::is_enabled();
 
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
+        let Ok(opacity_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            return;
+        };
+        let Ok(interval_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(opacity_menu);
+            let _ = DestroyMenu(menu);
+            return;
+        };
+
         let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+
+        let vis_label = if visible {
+            w!("Hide to Tray")
+        } else {
+            w!("Show Widget")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBILITY as usize, vis_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
         let _ = AppendMenuW(
             menu,
             check(expanded),
             MENU_TOGGLE_VIEW as usize,
             w!("Expanded View"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            check(always_on_top),
+            MENU_TOGGLE_TOP as usize,
+            w!("Always on Top"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            check(click_through),
+            MENU_TOGGLE_CLICK_THROUGH as usize,
+            w!("Click-Through"),
+        );
+
+        for &(id, preset, label) in OPACITY_PRESETS {
+            let active = (opacity - preset).abs() < 0.03;
+            let _ = AppendMenuW(opacity_menu, check(active), id as usize, label);
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, opacity_menu.0 as usize, w!("Opacity"));
+
+        for &(id, preset_ms, label) in INTERVAL_PRESETS {
+            let _ = AppendMenuW(
+                interval_menu,
+                check(interval_ms == preset_ms),
+                id as usize,
+                label,
+            );
+        }
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            interval_menu.0 as usize,
+            w!("Refresh Interval"),
+        );
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            check(autostart_on),
+            MENU_TOGGLE_AUTOSTART as usize,
+            w!("Start with Windows"),
         );
         let _ = AppendMenuW(
             menu,
@@ -602,25 +909,40 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
             hwnd,
             None,
         );
+        // Per Win32 TrackPopupMenu guidance, post WM_NULL so clicking outside dismisses cleanly.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        // DestroyMenu recursively frees submenus (`opacity_menu`, `interval_menu`).
         let _ = DestroyMenu(menu);
         cmd.0 as u32
     };
 
-    match cmd {
-        // Destroy from the top of the message loop, never from inside a handler.
-        MENU_EXIT => unsafe {
+    if cmd == MENU_EXIT {
+        unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        },
-        MENU_TOGGLE_VIEW | MENU_TOGGLE_PAUSE => {
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                if cmd == MENU_TOGGLE_VIEW {
-                    app.toggle_expanded();
-                } else {
-                    app.toggle_paused();
-                }
+        }
+        return;
+    }
+
+    let Ok(mut app) = cell.try_borrow_mut() else {
+        return;
+    };
+
+    match cmd {
+        MENU_TOGGLE_VISIBILITY => app.toggle_visibility(),
+        MENU_TOGGLE_VIEW => app.toggle_expanded(),
+        MENU_TOGGLE_TOP => app.toggle_always_on_top(),
+        MENU_TOGGLE_CLICK_THROUGH => app.toggle_click_through(),
+        MENU_TOGGLE_AUTOSTART => app.toggle_autostart(),
+        MENU_TOGGLE_PAUSE => app.toggle_manual_pause(),
+        _ => {
+            if let Some(&(_, preset, _)) = OPACITY_PRESETS.iter().find(|&&(id, _, _)| id == cmd) {
+                app.set_opacity(preset);
+            } else if let Some(&(_, preset_ms, _)) =
+                INTERVAL_PRESETS.iter().find(|&&(id, _, _)| id == cmd)
+            {
+                app.set_poll_interval(preset_ms);
             }
         }
-        _ => {}
     }
 }
 
@@ -653,7 +975,12 @@ unsafe extern "system" fn wnd_proc(
         // so re-entrant calls can never create aliasing `&mut WidgetApp`.
         let cell = &*ptr;
 
-        if msg == WM_RBUTTONUP {
+        if msg == WM_RBUTTONUP
+            || (msg == WM_APP_TRAY && {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU
+            })
+        {
             run_context_menu(hwnd, cell);
             return LRESULT(0);
         }
@@ -681,5 +1008,22 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_to_work_area_keeps_offscreen_window_visible() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(clamp_to_work_area(-200, -50, 304, 168, work), (0, 0));
+        assert_eq!(clamp_to_work_area(2500, 1500, 304, 168, work), (1616, 872));
     }
 }

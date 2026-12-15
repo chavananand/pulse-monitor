@@ -10,10 +10,12 @@ use crate::monitoring::TelemetryCache;
 const INITIAL_WARMUP: Duration = Duration::from_millis(200);
 const RESUME_WARMUP: Duration = Duration::from_millis(180);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ControlState {
     stop: bool,
     paused: bool,
+    interval: Duration,
+    interval_changed: bool,
 }
 
 pub struct TelemetryPoller {
@@ -47,11 +49,19 @@ impl TelemetryPoller {
         N: Fn() + Send + 'static,
     {
         let cache = TelemetryCache::new();
-        let control = Arc::new((Mutex::new(ControlState::default()), Condvar::new()));
+        let poll_interval = interval.max(Duration::from_millis(250));
+        let control = Arc::new((
+            Mutex::new(ControlState {
+                stop: false,
+                paused: false,
+                interval: poll_interval,
+                interval_changed: false,
+            }),
+            Condvar::new(),
+        ));
 
         let worker_cache = cache.clone();
         let worker_control = Arc::clone(&control);
-        let poll_interval = interval.max(Duration::from_millis(250));
 
         let handle = thread::Builder::new()
             .name("pulse-poller".to_string())
@@ -60,7 +70,6 @@ impl TelemetryPoller {
                     factory,
                     worker_cache,
                     worker_control,
-                    poll_interval,
                     initial_warmup,
                     resume_warmup,
                     on_update,
@@ -99,6 +108,18 @@ impl TelemetryPoller {
         }
     }
 
+    pub fn set_interval(&self, interval: Duration) {
+        let clamped = interval.max(Duration::from_millis(250));
+        let (lock, cvar) = &*self.control;
+        if let Ok(mut guard) = lock.lock()
+            && guard.interval != clamped
+        {
+            guard.interval = clamped;
+            guard.interval_changed = true;
+            cvar.notify_all();
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         let (lock, _) = &*self.control;
         lock.lock().map(|g| g.paused).unwrap_or(false)
@@ -126,7 +147,6 @@ fn poll_loop<S, F, N>(
     factory: F,
     cache: TelemetryCache,
     control: Arc<(Mutex<ControlState>, Condvar)>,
-    interval: Duration,
     initial_warmup: Duration,
     resume_warmup: Duration,
     on_update: N,
@@ -138,7 +158,7 @@ fn poll_loop<S, F, N>(
     let mut source = factory();
 
     // Wait briefly so initial differential counters (CPU times, PDH rate) have a valid baseline.
-    if !wait_interruptible(&control, initial_warmup) {
+    if !wait_interruptible(&control, Some(initial_warmup)) {
         return;
     }
 
@@ -153,7 +173,7 @@ fn poll_loop<S, F, N>(
             was_paused = false;
             // Discard pre-pause differential baselines so resume never reports stale averages.
             source.reset_baselines();
-            if !wait_interruptible(&control, resume_warmup) {
+            if !wait_interruptible(&control, Some(resume_warmup)) {
                 return;
             }
             continue;
@@ -163,7 +183,7 @@ fn poll_loop<S, F, N>(
         cache.publish(snap);
         on_update();
 
-        if !wait_interruptible(&control, interval) {
+        if !wait_interruptible(&control, None) {
             return;
         }
     }
@@ -185,21 +205,32 @@ fn wait_while_paused(control: &(Mutex<ControlState>, Condvar), was_paused: &mut 
     !guard.stop
 }
 
-/// Sleeps for `duration` unless `stop` becomes true or `paused` flips to true.
+/// Sleeps for `fixed_duration` (or the live configured interval if `None`) unless
+/// `stop` becomes true, `paused` flips to true, or the interval changes.
 /// Returns `false` only when `stop` is requested.
-fn wait_interruptible(control: &(Mutex<ControlState>, Condvar), duration: Duration) -> bool {
-    if duration.is_zero() {
-        let (lock, _) = control;
-        return lock.lock().map(|g| !g.stop).unwrap_or(false);
-    }
-
+fn wait_interruptible(
+    control: &(Mutex<ControlState>, Condvar),
+    fixed_duration: Option<Duration>,
+) -> bool {
     let (lock, cvar) = control;
     let Ok(mut guard) = lock.lock() else {
         return false;
     };
-    let deadline = Instant::now() + duration;
+    guard.interval_changed = false;
+
+    let duration = fixed_duration.unwrap_or(guard.interval);
+    if duration.is_zero() {
+        return !guard.stop;
+    }
+
+    let start = Instant::now();
+    let mut deadline = start + duration;
 
     while !guard.stop && !guard.paused {
+        if fixed_duration.is_none() && guard.interval_changed {
+            guard.interval_changed = false;
+            deadline = start + guard.interval;
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -208,7 +239,7 @@ fn wait_interruptible(control: &(Mutex<ControlState>, Condvar), duration: Durati
             return false;
         };
         guard = next;
-        if timeout_res.timed_out() {
+        if timeout_res.timed_out() && !guard.interval_changed {
             break;
         }
     }
