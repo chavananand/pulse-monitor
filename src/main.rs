@@ -18,7 +18,7 @@ fn main() {
         show_fatal_error(&format!("Pulse Monitor stopped unexpectedly.\n\n{info}"));
     }));
 
-    let config = settings::AppConfig::default();
+    let config = settings::AppConfig::load();
     if let Err(err) = platform::window::run(config) {
         show_fatal_error(&format!(
             "Pulse Monitor could not start.\n\n{}\n(HRESULT 0x{:08X})",

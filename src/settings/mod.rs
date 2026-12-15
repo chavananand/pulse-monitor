@@ -1,4 +1,13 @@
-//! User preferences and TOML configuration persistence (Stage 5).
+//! User preferences and TOML configuration persistence.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MIN_POLL_INTERVAL_MS: u64 = 500;
+pub const MAX_POLL_INTERVAL_MS: u64 = 10_000;
+pub const MIN_OPACITY: f32 = 0.45;
+pub const MAX_OPACITY: f32 = 1.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
@@ -6,6 +15,10 @@ pub struct AppConfig {
     pub always_on_top: bool,
     pub compact_view: bool,
     pub opacity: f32,
+    pub click_through: bool,
+    pub start_with_windows: bool,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
 }
 
 impl Default for AppConfig {
@@ -15,8 +28,140 @@ impl Default for AppConfig {
             always_on_top: true,
             compact_view: true,
             opacity: 0.92,
+            click_through: false,
+            start_with_windows: false,
+            window_x: None,
+            window_y: None,
         }
     }
+}
+
+impl AppConfig {
+    pub fn config_path() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("pulse-monitor").join("config.toml"))
+    }
+
+    pub fn load() -> Self {
+        match Self::config_path() {
+            Some(path) => Self::load_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = Self::config_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::from_toml_str(&contents)
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, self.to_toml_string())
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.poll_interval_ms = self
+            .poll_interval_ms
+            .clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(MIN_OPACITY, MAX_OPACITY)
+        } else {
+            Self::default().opacity
+        };
+        self
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        let cfg = self.clone().sanitized();
+        let mut out = String::with_capacity(256);
+        out.push_str("# Pulse Monitor configuration\n");
+        let _ = writeln!(out, "poll_interval_ms = {}", cfg.poll_interval_ms);
+        let _ = writeln!(out, "always_on_top = {}", cfg.always_on_top);
+        let _ = writeln!(out, "compact_view = {}", cfg.compact_view);
+        let _ = writeln!(out, "opacity = {:.2}", cfg.opacity);
+        let _ = writeln!(out, "click_through = {}", cfg.click_through);
+        let _ = writeln!(out, "start_with_windows = {}", cfg.start_with_windows);
+        if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
+            let _ = writeln!(out, "window_x = {x}");
+            let _ = writeln!(out, "window_y = {y}");
+        }
+        out
+    }
+
+    pub fn from_toml_str(input: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in input.lines() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() || line.starts_with('[') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "poll_interval_ms" => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        cfg.poll_interval_ms = v;
+                    }
+                }
+                "always_on_top" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.always_on_top = v;
+                    }
+                }
+                "compact_view" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.compact_view = v;
+                    }
+                }
+                "opacity" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        cfg.opacity = v;
+                    }
+                }
+                "click_through" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.click_through = v;
+                    }
+                }
+                "start_with_windows" => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        cfg.start_with_windows = v;
+                    }
+                }
+                "window_x" => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        cfg.window_x = Some(v);
+                    }
+                }
+                "window_y" => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        cfg.window_y = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg.sanitized()
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    line.split('#').next().unwrap_or(line)
 }
 
 #[cfg(test)]
@@ -27,5 +172,61 @@ mod tests {
     fn default_config_uses_sensible_polling_interval() {
         let config = AppConfig::default();
         assert!((1000..=2000).contains(&config.poll_interval_ms));
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_all_fields() {
+        let original = AppConfig {
+            poll_interval_ms: 2000,
+            always_on_top: false,
+            compact_view: false,
+            opacity: 0.75,
+            click_through: true,
+            start_with_windows: true,
+            window_x: Some(1420),
+            window_y: Some(-40),
+        };
+        let encoded = original.to_toml_string();
+        let decoded = AppConfig::from_toml_str(&encoded);
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn invalid_and_out_of_range_values_are_clamped_or_defaulted() {
+        let raw = r#"
+            # User edited file
+            poll_interval_ms = 50
+            opacity = 9.5
+            always_on_top = not_a_bool
+            unknown_key = 42
+        "#;
+        let parsed = AppConfig::from_toml_str(raw);
+        assert_eq!(parsed.poll_interval_ms, MIN_POLL_INTERVAL_MS);
+        assert_eq!(parsed.opacity, MAX_OPACITY);
+        assert!(parsed.always_on_top);
+        assert_eq!(parsed.window_x, None);
+    }
+
+    #[test]
+    fn save_and_load_round_trip_on_disk() {
+        let dir = std::env::temp_dir().join("pulse_monitor_cfg_test");
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+
+        let cfg = AppConfig {
+            poll_interval_ms: 1000,
+            always_on_top: false,
+            compact_view: true,
+            opacity: 0.80,
+            click_through: false,
+            start_with_windows: false,
+            window_x: Some(300),
+            window_y: Some(120),
+        };
+        cfg.save_to(&path).expect("save config");
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
