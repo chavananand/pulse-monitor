@@ -1,5 +1,6 @@
 //! Frameless, focus-free, DPI-aware Windows 11 widget window and message loop.
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -16,15 +17,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
@@ -256,64 +257,6 @@ impl WidgetApp {
         }
         self.render();
     }
-
-    fn show_context_menu(&mut self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let view_flags = MF_STRING
-                | if self.expanded {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                menu,
-                view_flags,
-                MENU_TOGGLE_VIEW as usize,
-                w!("Expanded View"),
-            );
-
-            let pause_flags = MF_STRING
-                | if self.is_paused() {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                menu,
-                pause_flags,
-                MENU_TOGGLE_PAUSE as usize,
-                w!("Pause Polling"),
-            );
-
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenuEx(
-                menu,
-                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 as u32 {
-                MENU_TOGGLE_VIEW => self.toggle_expanded(),
-                MENU_TOGGLE_PAUSE => self.toggle_paused(),
-                MENU_EXIT => {
-                    let _ = DestroyWindow(self.hwnd);
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 pub fn run(config: AppConfig) -> Result<()> {
@@ -388,7 +331,7 @@ pub fn run(config: AppConfig) -> Result<()> {
         });
         let cache = poller.cache();
 
-        let app = Box::new(WidgetApp {
+        let app = Box::new(RefCell::new(WidgetApp {
             hwnd,
             dpi,
             acrylic_active,
@@ -408,21 +351,27 @@ pub fn run(config: AppConfig) -> Result<()> {
             last_phys_w: phys_w,
             last_phys_h: phys_h,
             start_time: Instant::now(),
-        });
+        }));
 
-        let app_ptr = Box::into_raw(app);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        // `run()` keeps ownership; the window holds only a shared pointer, valid until
+        // `WM_DESTROY` clears it. The box outlives every `wnd_proc` call.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *app as isize);
 
         // Render subtle loading state immediately while background thread initializes sensors.
-        (*app_ptr).render();
+        app.borrow_mut().render();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        // GetMessageW returns -1 on error, which must end the loop too.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        // If the loop ended without WM_DESTROY, detach before the app is dropped.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        // Dropping the app stops the poller (joins its thread) and releases the renderer.
+        drop(app);
         Ok(())
     }
 }
@@ -444,6 +393,237 @@ unsafe fn default_top_right_position(win_w: i32, dpi: f32) -> (i32, i32) {
     }
 }
 
+/// How `wnd_proc` finishes a message after the app borrow is released.
+enum Reply {
+    Handled(LRESULT),
+    /// Forward to `DefWindowProcW` (which may send further messages to this window).
+    Default,
+    /// Move the window to this screen position (drag). `SetWindowPos` can synchronously
+    /// send `WM_DPICHANGED` when crossing monitors, so it must run unborrowed.
+    MoveTo(POINT),
+}
+
+fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+impl WidgetApp {
+    /// Handles one message while `self` is mutably borrowed.
+    ///
+    /// Rule: nothing in here may call an API that runs a modal message loop
+    /// (menus, dialogs) or whose synchronously-sent messages we need to handle.
+    /// Such calls are returned as a `Reply` and performed by `wnd_proc` after
+    /// the borrow is dropped. Messages that re-enter during a borrow are sent to
+    /// `DefWindowProcW`.
+    unsafe fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Reply {
+        unsafe {
+            match msg {
+                WM_PAINT => {
+                    self.render();
+                    Reply::Default
+                }
+
+                WM_APP_TELEMETRY => {
+                    self.on_telemetry_ready();
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_TIMER => {
+                    if wparam.0 == TIMER_ANIM {
+                        let now = self.now_ms();
+                        let still_running = self.animator.advance(now);
+                        self.render();
+                        if !still_running {
+                            self.stop_anim_timer();
+                        }
+                    } else if wparam.0 == TIMER_RECOVER && self.try_rebuild_renderer() {
+                        self.render();
+                    }
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_LBUTTONDOWN => {
+                    let (x_px, y_px) = lparam_point(lparam);
+                    let (x_dip, y_dip) = (self.px_to_dip(x_px), self.px_to_dip(y_px));
+
+                    if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                        self.pending_toggle_click = true;
+                    } else {
+                        self.pending_toggle_click = false;
+                        self.dragging = true;
+                        let _ = GetCursorPos(&mut self.drag_start_cursor);
+                        let mut rect = RECT::default();
+                        let _ = GetWindowRect(self.hwnd, &mut rect);
+                        self.drag_start_win_pos = POINT {
+                            x: rect.left,
+                            y: rect.top,
+                        };
+                    }
+                    SetCapture(self.hwnd);
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_MOUSEMOVE => {
+                    if self.dragging {
+                        let mut cursor = POINT::default();
+                        if GetCursorPos(&mut cursor).is_ok() {
+                            return Reply::MoveTo(POINT {
+                                x: self.drag_start_win_pos.x + cursor.x - self.drag_start_cursor.x,
+                                y: self.drag_start_win_pos.y + cursor.y - self.drag_start_cursor.y,
+                            });
+                        }
+                        return Reply::Handled(LRESULT(0));
+                    }
+
+                    if !self.tracking_mouse_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            self.tracking_mouse_leave = true;
+                        }
+                    }
+
+                    let (x_px, y_px) = lparam_point(lparam);
+                    let hovered = theme::toggle_button_rect()
+                        .contains(self.px_to_dip(x_px), self.px_to_dip(y_px));
+                    let now = self.now_ms();
+                    self.animator.set_toggle_hovered(hovered, now);
+                    if self.animator.is_animating() {
+                        self.ensure_anim_timer();
+                    }
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_MOUSELEAVE => {
+                    self.tracking_mouse_leave = false;
+                    let now = self.now_ms();
+                    self.animator.set_toggle_hovered(false, now);
+                    if self.animator.is_animating() {
+                        self.ensure_anim_timer();
+                    }
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_LBUTTONUP => {
+                    let (x_px, y_px) = lparam_point(lparam);
+                    let (x_dip, y_dip) = (self.px_to_dip(x_px), self.px_to_dip(y_px));
+
+                    if self.dragging {
+                        self.dragging = false;
+                        let _ = ReleaseCapture();
+                    } else if self.pending_toggle_click {
+                        self.pending_toggle_click = false;
+                        let _ = ReleaseCapture();
+                        if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                            self.toggle_expanded();
+                        }
+                    }
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_DPICHANGED => {
+                    let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32 as f32;
+                    self.dpi = new_dpi.max(96.0);
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let (phys_w, phys_h) = self.current_phys_size();
+                    self.last_phys_w = phys_w;
+                    self.last_phys_h = phys_h;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        phys_w as i32,
+                        phys_h as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    self.resize_renderer(phys_w, phys_h);
+                    self.render();
+                    Reply::Handled(LRESULT(0))
+                }
+
+                WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                    self.acrylic_active = acrylic::configure_backdrop(self.hwnd);
+                    self.render();
+                    Reply::Handled(LRESULT(0))
+                }
+
+                _ => Reply::Default,
+            }
+        }
+    }
+}
+
+/// Shows the context menu and applies the chosen command.
+///
+/// `TrackPopupMenuEx` runs a modal message loop that keeps dispatching telemetry,
+/// timer and paint messages to `wnd_proc`, so the app must not be borrowed while
+/// it runs: state is read before and the command applied after, each in a short borrow.
+unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
+    let Ok((expanded, paused)) = cell.try_borrow().map(|app| (app.expanded, app.is_paused()))
+    else {
+        return;
+    };
+
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(
+            menu,
+            check(expanded),
+            MENU_TOGGLE_VIEW as usize,
+            w!("Expanded View"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            check(paused),
+            MENU_TOGGLE_PAUSE as usize,
+            w!("Pause Polling"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as u32
+    };
+
+    match cmd {
+        // Destroy from the top of the message loop, never from inside a handler.
+        MENU_EXIT => unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        MENU_TOGGLE_VIEW | MENU_TOGGLE_PAUSE => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if cmd == MENU_TOGGLE_VIEW {
+                    app.toggle_expanded();
+                } else {
+                    app.toggle_paused();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -451,187 +631,55 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_CREATE {
-            return LRESULT(0);
+        // Stateless replies: answered without app state, so they are correct even re-entrantly.
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => return LRESULT(1), // HTCLIENT
+            WM_DESTROY => {
+                // Detach only. `run()` owns the app and drops it after the message loop
+                // exits, so no handler frame up the stack can observe it being freed.
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
         }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetApp;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WidgetApp>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let app = &mut *ptr;
+        // Shared reference only: `RefCell` arbitrates mutable access at runtime,
+        // so re-entrant calls can never create aliasing `&mut WidgetApp`.
+        let cell = &*ptr;
 
-        match msg {
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        if msg == WM_RBUTTONUP {
+            run_context_menu(hwnd, cell);
+            return LRESULT(0);
+        }
 
-            WM_NCHITTEST => LRESULT(1), // HTCLIENT
+        let reply = match cell.try_borrow_mut() {
+            Ok(mut app) => app.handle_message(msg, wparam, lparam),
+            // Re-entered while another handler holds the app (e.g. messages sent
+            // synchronously by SetWindowPos or SetCapture): default handling.
+            Err(_) => Reply::Default,
+        };
 
-            WM_PAINT => {
-                app.render();
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-
-            WM_APP_TELEMETRY => {
-                app.on_telemetry_ready();
-                LRESULT(0)
-            }
-
-            WM_TIMER => {
-                if wparam.0 == TIMER_ANIM {
-                    let now = app.now_ms();
-                    let still_running = app.animator.advance(now);
-                    app.render();
-                    if !still_running {
-                        app.stop_anim_timer();
-                    }
-                } else if wparam.0 == TIMER_RECOVER && app.try_rebuild_renderer() {
-                    app.render();
-                }
-                LRESULT(0)
-            }
-
-            WM_LBUTTONDOWN => {
-                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let x_dip = app.px_to_dip(x_px);
-                let y_dip = app.px_to_dip(y_px);
-
-                if theme::toggle_button_rect().contains(x_dip, y_dip) {
-                    app.pending_toggle_click = true;
-                    SetCapture(hwnd);
-                } else {
-                    app.pending_toggle_click = false;
-                    app.dragging = true;
-                    let _ = GetCursorPos(&mut app.drag_start_cursor);
-                    let mut rect = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut rect);
-                    app.drag_start_win_pos = POINT {
-                        x: rect.left,
-                        y: rect.top,
-                    };
-                    SetCapture(hwnd);
-                }
-                LRESULT(0)
-            }
-
-            WM_MOUSEMOVE => {
-                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-
-                if app.dragging {
-                    let mut cursor = POINT::default();
-                    if GetCursorPos(&mut cursor).is_ok() {
-                        let dx = cursor.x - app.drag_start_cursor.x;
-                        let dy = cursor.y - app.drag_start_cursor.y;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            app.drag_start_win_pos.x + dx,
-                            app.drag_start_win_pos.y + dy,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                } else {
-                    if !app.tracking_mouse_leave {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        if TrackMouseEvent(&mut tme).is_ok() {
-                            app.tracking_mouse_leave = true;
-                        }
-                    }
-
-                    let x_dip = app.px_to_dip(x_px);
-                    let y_dip = app.px_to_dip(y_px);
-                    let hovered = theme::toggle_button_rect().contains(x_dip, y_dip);
-                    let now = app.now_ms();
-                    app.animator.set_toggle_hovered(hovered, now);
-                    if app.animator.is_animating() {
-                        app.ensure_anim_timer();
-                    }
-                }
-                LRESULT(0)
-            }
-
-            WM_MOUSELEAVE => {
-                app.tracking_mouse_leave = false;
-                let now = app.now_ms();
-                app.animator.set_toggle_hovered(false, now);
-                if app.animator.is_animating() {
-                    app.ensure_anim_timer();
-                }
-                LRESULT(0)
-            }
-
-            WM_LBUTTONUP => {
-                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let x_dip = app.px_to_dip(x_px);
-                let y_dip = app.px_to_dip(y_px);
-
-                if app.dragging {
-                    app.dragging = false;
-                    let _ = ReleaseCapture();
-                } else if app.pending_toggle_click {
-                    app.pending_toggle_click = false;
-                    let _ = ReleaseCapture();
-                    if theme::toggle_button_rect().contains(x_dip, y_dip) {
-                        app.toggle_expanded();
-                    }
-                }
-                LRESULT(0)
-            }
-
-            WM_RBUTTONUP => {
-                app.show_context_menu();
-                LRESULT(0)
-            }
-
-            WM_DPICHANGED => {
-                let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32 as f32;
-                app.dpi = new_dpi.max(96.0);
-                let suggested = &*(lparam.0 as *const RECT);
-                let (phys_w, phys_h) = app.current_phys_size();
-                app.last_phys_w = phys_w;
-                app.last_phys_h = phys_h;
+        match reply {
+            Reply::Handled(result) => result,
+            Reply::Default => DefWindowProcW(hwnd, msg, wparam, lparam),
+            Reply::MoveTo(pos) => {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    phys_w as i32,
-                    phys_h as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    pos.x,
+                    pos.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                app.resize_renderer(phys_w, phys_h);
-                app.render();
                 LRESULT(0)
             }
-
-            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
-                app.acrylic_active = acrylic::configure_backdrop(hwnd);
-                app.render();
-                LRESULT(0)
-            }
-
-            WM_DESTROY => {
-                app.stop_anim_timer();
-                app.stop_recovery_timer();
-                if let Some(mut poller) = app.poller.take() {
-                    poller.stop();
-                }
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
