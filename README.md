@@ -7,7 +7,7 @@ A minimal, low-overhead Windows 11 desktop performance widget built in Rust.
 - **Minimalist & modern:** Compact floating glass widget (280–340 px wide) inspired by clean macOS system monitors.
 - **Ultra-lightweight:** Built directly on Win32, Direct2D, and DirectWrite via the `windows` crate—targeting ~5–12 MB RAM and ~0% idle CPU.
 - **No bloat:** No Electron/WebView2, no accounts, no telemetry, no ads, no database.
-- **Honest telemetry:** Displays `N/A` when a sensor is unavailable rather than fabricating values.
+- **Honest telemetry:** Hides a reading when its sensor is unavailable rather than fabricating values.
 
 ## Technology Stack
 

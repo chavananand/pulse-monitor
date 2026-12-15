@@ -17,7 +17,7 @@ pub use system::SystemTelemetrySource;
 use std::sync::Arc;
 
 /// Point-in-time hardware telemetry snapshot.
-/// Unavailable sensors are represented as `None` and rendered as `N/A`.
+/// Unavailable sensors are represented as `None` and hidden in the UI.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HardwareSnapshot {
     pub cpu: CpuMetrics,

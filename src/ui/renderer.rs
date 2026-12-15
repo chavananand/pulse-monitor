@@ -49,6 +49,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::hardware::GpuMetrics;
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
@@ -56,6 +57,46 @@ use crate::ui::theme::{
     OUTER_PAD_TOP, OUTER_PAD_X, Palette, SECTION_GAP, SECTION_TOP_Y, WIDGET_WIDTH,
     WINDOW_CORNER_RADIUS,
 };
+
+/// Headline value shown when its sensor is unavailable. Secondary fields are omitted
+/// instead, so the widget never shows "N/A".
+const NO_VALUE: &str = "—";
+/// Separator between secondary fields, e.g. "61°C  ·  5.2 / 8 GB".
+const PART_SEPARATOR: &str = "  ·  ";
+
+/// Appends `part` to `out`, preceded by a separator when `out` already has content.
+fn push_part(out: &mut String, part: std::fmt::Arguments<'_>) {
+    if !out.is_empty() {
+        out.push_str(PART_SEPARATOR);
+    }
+    let _ = out.write_fmt(part);
+}
+
+/// GPU inline metadata: temperature and VRAM, each only when available.
+fn format_gpu_meta(out: &mut String, gpu: &GpuMetrics) {
+    if let Some(t) = gpu.temperature_c {
+        push_part(out, format_args!("{t:.0}°C"));
+    }
+    match (gpu.vram_used_gb(), gpu.vram_total_gb()) {
+        (Some(used), Some(total)) => push_part(out, format_args!("{used:.1} / {total:.0} GB")),
+        (None, Some(total)) => push_part(out, format_args!("{total:.0} GB")),
+        _ => {}
+    }
+}
+
+/// Expanded detail line: clock and power, each only when available.
+fn format_clock_power(out: &mut String, clock_mhz: Option<u32>, power_watts: Option<f32>) {
+    match clock_mhz {
+        Some(mhz) if mhz >= 1000 => {
+            push_part(out, format_args!("{:.2} GHz", mhz as f32 / 1000.0));
+        }
+        Some(mhz) => push_part(out, format_args!("{mhz} MHz")),
+        None => {}
+    }
+    if let Some(watts) = power_watts {
+        push_part(out, format_args!("{watts:.0} W"));
+    }
+}
 
 /// Sparkline height in DIPs. Fixed so gradient brushes can be built once in local space.
 const SPARK_HEIGHT: f32 = 19.0;
@@ -602,16 +643,10 @@ impl D2DRenderer {
                 self.scratch_str.push_str("Sampling…");
                 self.brushes.text_muted.clone()
             } else {
-                match snap.cpu.temperature_c {
-                    Some(t) => {
-                        let _ = write!(self.scratch_str, "{:.0}°C", t);
-                        self.brushes.text_secondary.clone()
-                    }
-                    None => {
-                        self.scratch_str.push_str("N/A");
-                        self.brushes.text_muted.clone()
-                    }
+                if let Some(t) = snap.cpu.temperature_c {
+                    let _ = write!(self.scratch_str, "{:.0}°C", t);
                 }
+                self.brushes.text_secondary.clone()
             };
             self.draw_scratch_text(
                 card_slot(card, FIELD_META),
@@ -637,7 +672,7 @@ impl D2DRenderer {
                         self.brushes.text_primary.clone()
                     }
                     None => {
-                        self.scratch_str.push_str("N/A");
+                        self.scratch_str.push_str(NO_VALUE);
                         self.brushes.text_muted.clone()
                     }
                 }
@@ -717,26 +752,8 @@ impl D2DRenderer {
                 self.scratch_str.push_str("Sampling…");
                 self.brushes.text_muted.clone()
             } else {
-                match snap.gpu.temperature_c {
-                    Some(t) => {
-                        let _ = write!(self.scratch_str, "{:.0}°C", t);
-                    }
-                    None => self.scratch_str.push_str("N/A"),
-                }
-                match (snap.gpu.vram_used_gb(), snap.gpu.vram_total_gb()) {
-                    (Some(u), Some(tot)) => {
-                        let _ = write!(self.scratch_str, "  ·  {:.1} / {:.0} GB", u, tot);
-                    }
-                    (None, Some(tot)) => {
-                        let _ = write!(self.scratch_str, "  ·  N/A / {:.0} GB", tot);
-                    }
-                    _ => self.scratch_str.push_str("  ·  N/A"),
-                }
-                if snap.gpu.temperature_c.is_some() || snap.gpu.vram_total_mb.is_some() {
-                    self.brushes.text_secondary.clone()
-                } else {
-                    self.brushes.text_muted.clone()
-                }
+                format_gpu_meta(&mut self.scratch_str, &snap.gpu);
+                self.brushes.text_secondary.clone()
             };
             self.draw_scratch_text(
                 card_slot(card, FIELD_META),
@@ -761,7 +778,7 @@ impl D2DRenderer {
                         self.brushes.text_primary.clone()
                     }
                     None => {
-                        self.scratch_str.push_str("N/A");
+                        self.scratch_str.push_str(NO_VALUE);
                         self.brushes.text_muted.clone()
                     }
                 }
@@ -845,10 +862,7 @@ impl D2DRenderer {
                         let _ = write!(self.scratch_str, "{:.1} / {:.0} GB", u, tot);
                         self.brushes.text_secondary.clone()
                     }
-                    _ => {
-                        self.scratch_str.push_str("N/A");
-                        self.brushes.text_muted.clone()
-                    }
+                    _ => self.brushes.text_muted.clone(),
                 }
             };
             self.draw_scratch_text(
@@ -874,7 +888,7 @@ impl D2DRenderer {
                         self.brushes.text_primary.clone()
                     }
                     None => {
-                        self.scratch_str.push_str("N/A");
+                        self.scratch_str.push_str(NO_VALUE);
                         self.brushes.text_muted.clone()
                     }
                 }
@@ -920,14 +934,10 @@ impl D2DRenderer {
                 self.scratch_str.clear();
                 if !initialized {
                     self.scratch_str.push_str("···");
-                } else {
-                    match (snap.memory.used_gb(), snap.memory.total_gb()) {
-                        (Some(u), Some(tot)) => {
-                            let free = (tot - u).max(0.0);
-                            let _ = write!(self.scratch_str, "{:.1} GB free", free);
-                        }
-                        _ => self.scratch_str.push_str("N/A"),
-                    }
+                } else if let (Some(u), Some(tot)) = (snap.memory.used_gb(), snap.memory.total_gb())
+                {
+                    let free = (tot - u).max(0.0);
+                    let _ = write!(self.scratch_str, "{:.1} GB free", free);
                 }
                 self.draw_scratch_text(
                     card_slot(card, FIELD_DETAIL_RIGHT),
@@ -996,22 +1006,7 @@ impl D2DRenderer {
             if !initialized {
                 self.scratch_str.push_str("···");
             } else {
-                match clock_mhz {
-                    Some(mhz) if mhz >= 1000 => {
-                        let _ = write!(self.scratch_str, "{:.2} GHz", mhz as f32 / 1000.0);
-                    }
-                    Some(mhz) => {
-                        let _ = write!(self.scratch_str, "{} MHz", mhz);
-                    }
-                    None => self.scratch_str.push_str("N/A"),
-                }
-                self.scratch_str.push_str("  ·  ");
-                match power_watts {
-                    Some(w) => {
-                        let _ = write!(self.scratch_str, "{:.0} W", w);
-                    }
-                    None => self.scratch_str.push_str("N/A"),
-                }
+                format_clock_power(&mut self.scratch_str, clock_mhz, power_watts);
             }
             self.draw_scratch_text(
                 card_slot(card, FIELD_DETAIL_RIGHT),
@@ -1658,6 +1653,76 @@ mod tests {
                 r.text_cache[card_slot(CARD_CPU, FIELD_LABEL)].layout,
                 cpu_label_layout
             );
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn gpu_meta_omits_missing_fields() {
+        let mut out = String::new();
+        format_gpu_meta(&mut out, &GpuMetrics::default());
+        assert_eq!(out, "");
+
+        let gpu = GpuMetrics {
+            temperature_c: Some(61.0),
+            vram_used_mb: Some(5 * 1024),
+            vram_total_mb: Some(8 * 1024),
+            ..Default::default()
+        };
+        out.clear();
+        format_gpu_meta(&mut out, &gpu);
+        assert_eq!(out, "61°C  ·  5.0 / 8 GB");
+
+        let total_only = GpuMetrics {
+            vram_total_mb: Some(8 * 1024),
+            ..Default::default()
+        };
+        out.clear();
+        format_gpu_meta(&mut out, &total_only);
+        assert_eq!(out, "8 GB");
+    }
+
+    #[test]
+    fn clock_power_omits_missing_fields() {
+        let mut out = String::new();
+        format_clock_power(&mut out, None, None);
+        assert_eq!(out, "");
+
+        format_clock_power(&mut out, Some(3985), Some(48.8));
+        assert_eq!(out, "3.98 GHz  ·  49 W");
+
+        out.clear();
+        format_clock_power(&mut out, None, Some(18.2));
+        assert_eq!(out, "18 W");
+
+        out.clear();
+        format_clock_power(&mut out, Some(850), None);
+        assert_eq!(out, "850 MHz");
+    }
+
+    /// With every sensor missing, no text slot may say "N/A".
+    #[test]
+    fn widget_never_draws_na_when_sensors_are_missing() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut state = MonitorState::default();
+            state.update(crate::hardware::HardwareSnapshot::default());
+            let anim = settled_animator(&state);
+
+            r.render(&state, &anim, false, false, 292.0).expect("frame");
+
+            for (slot, cached) in r.text_cache.iter().enumerate() {
+                assert!(
+                    !cached.text.contains("N/A"),
+                    "slot {slot} drew {:?}",
+                    cached.text
+                );
+            }
+            let cpu_value = &r.text_cache[card_slot(CARD_CPU, FIELD_VALUE)].text;
+            assert_eq!(cpu_value, NO_VALUE, "missing headline value shows a dash");
 
             drop(r);
             let _ = DestroyWindow(hwnd);
