@@ -9,6 +9,7 @@
 | **CPU Package Power** | PDH `Energy Meter` counters (Intel RAPL via the Windows Energy Metering Interface), averaged per poll from cumulative energy; hidden if absent | Windows publishes RAPL energy to user mode: no driver, no admin. The ACPI thermal zone is not used: it reports a firmware placeholder, not the CPU. |
 | **CPU Temperature** | Hidden by default + optional PawnIO provider (future) | Die temperature lives in MSRs, readable only from kernel mode. WinRing0 is blocked by Windows Defender / HVCI, and admin rights alone do not help; PawnIO can be enabled optionally without compromising default safety. |
 | **GPU Telemetry** | `nvml-wrapper` (NVIDIA), ADLX + D3DKMT fallback (AMD / DXGI) | Dynamic DLL loading (`nvml.dll` / `amdadlx64.dll`) with zero driver installation and universal fallback. |
+| **GPU Utilization** | PDH `GPU Engine(*)\Utilization Percentage` for the adapter's LUID: per-engine sum over processes, busiest engine wins | Same source and math as Task Manager, and vendor-neutral (NVIDIA, AMD, Intel). NVML's utilization counts any kernel activity in a short window, which at idle clocks shows 40-60% spikes that Task Manager reports as ~1-2%. |
 | **Memory** | `GlobalMemoryStatusEx` | Single fast Win32 syscall with negligible overhead. |
 | **Settings** | TOML file (`serde` + `toml`) | Simple human-readable config in `%LOCALAPPDATA%\pulse-monitor\config.toml`. |
 
