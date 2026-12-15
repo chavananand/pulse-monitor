@@ -104,15 +104,30 @@ jobs:
         run: |
           Write-Warning "No signing secrets configured (SIGNPATH_API_TOKEN or AZURE_CLIENT_ID). Publishing unsigned binary."
 
+      - name: Package MSIX (unsigned for Microsoft Store)
+        shell: pwsh
+        run: |
+          $tagVer = if ("${{ github.ref_name }}" -match '^v?\d+\.\d+\.\d+') { "${{ github.ref_name }}" } else { "" }
+          ./scripts/package-msix.ps1 `
+            -SkipBuild `
+            -ExePath dist/pulse-monitor.exe `
+            -OutputPath dist/pulse-monitor.msix `
+            -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
+            -Publisher "${{ vars.MSIX_PUBLISHER }}" `
+            -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY }}" `
+            -Version $tagVer
+
       - name: Package zip and SHA-256 checksums
         shell: pwsh
         run: |
           Compress-Archive -Path dist/pulse-monitor.exe, README.md -DestinationPath dist/pulse-monitor-win64.zip -Force
           $exeHash = (Get-FileHash dist/pulse-monitor.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash dist/pulse-monitor-win64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $msixHash = (Get-FileHash dist/pulse-monitor.msix -Algorithm SHA256).Hash.ToLowerInvariant()
           @(
             "$exeHash  pulse-monitor.exe"
             "$zipHash  pulse-monitor-win64.zip"
+            "$msixHash  pulse-monitor.msix"
           ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
 
       - name: Upload workflow release bundle
@@ -122,6 +137,7 @@ jobs:
           path: |
             dist/pulse-monitor.exe
             dist/pulse-monitor-win64.zip
+            dist/pulse-monitor.msix
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -133,7 +149,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/SHA256SUMS.txt --clobber
+            gh release upload $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/pulse-monitor.msix dist/SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/SHA256SUMS.txt --title "Pulse Monitor $tag" --generate-notes
+            gh release create $tag dist/pulse-monitor.exe dist/pulse-monitor-win64.zip dist/pulse-monitor.msix dist/SHA256SUMS.txt --title "Pulse Monitor $tag" --generate-notes
           }

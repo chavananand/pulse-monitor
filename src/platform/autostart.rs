@@ -2,14 +2,20 @@
 
 use std::path::Path;
 
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, w};
 
+use crate::platform::install;
+
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "PulseMonitor";
+const STARTUP_TASK_ID: &str = "PulseMonitorStartup";
 
 pub fn format_run_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
@@ -27,6 +33,9 @@ pub fn command_matches(registered: &str, exe: &Path) -> bool {
 /// another build or an old install location does not count, so the menu shows it as
 /// off and toggling it on re-registers the current exe.
 pub fn is_enabled() -> bool {
+    if install::is_packaged() {
+        return is_packaged_startup_enabled();
+    }
     let (Some(registered), Ok(exe)) = (registered_command(), std::env::current_exe()) else {
         return false;
     };
@@ -83,6 +92,9 @@ fn registered_command() -> Option<String> {
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    if install::is_packaged() {
+        return set_packaged_startup_enabled(enabled);
+    }
     unsafe {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(
@@ -122,6 +134,80 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
 
         let _ = RegCloseKey(hkey);
         result
+    }
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn enter() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Some(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self {
+                should_uninit: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn is_packaged_startup_enabled() -> bool {
+    let Some(_com) = ComGuard::enter() else {
+        return false;
+    };
+    let Ok(op) = StartupTask::GetAsync(&HSTRING::from(STARTUP_TASK_ID)) else {
+        return false;
+    };
+    let Ok(task) = op.join() else {
+        return false;
+    };
+    matches!(
+        task.State(),
+        Ok(StartupTaskState::Enabled) | Ok(StartupTaskState::EnabledByPolicy)
+    )
+}
+
+fn set_packaged_startup_enabled(enabled: bool) -> Result<(), String> {
+    let _com = ComGuard::enter().ok_or_else(|| "Failed to initialize COM".to_string())?;
+    let task = StartupTask::GetAsync(&HSTRING::from(STARTUP_TASK_ID))
+        .map_err(|e| format!("Failed to query StartupTask: {e}"))?
+        .join()
+        .map_err(|e| format!("Failed to load StartupTask: {e}"))?;
+
+    if enabled {
+        let state = task
+            .RequestEnableAsync()
+            .map_err(|e| format!("Failed to request startup permission: {e}"))?
+            .join()
+            .map_err(|e| format!("Failed to enable startup task: {e}"))?;
+        if matches!(
+            state,
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+        ) {
+            Ok(())
+        } else {
+            Err(format!("Startup task disabled ({state:?})"))
+        }
+    } else {
+        task.Disable()
+            .map_err(|e| format!("Failed to disable startup task: {e}"))
     }
 }
 

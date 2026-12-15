@@ -9,7 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError,
+    HANDLE, HWND,
+};
+use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, OpenProcess, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
     WaitForSingleObject,
@@ -69,11 +73,23 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
 }
 
+/// True when running inside a packaged MSIX/Microsoft Store container.
+pub fn is_packaged() -> bool {
+    unsafe {
+        let mut len = 0u32;
+        let err = GetCurrentPackageFullName(&mut len, None);
+        err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_SUCCESS
+    }
+}
+
 /// Handles install/update on launch. Returns `true` when this process should go on to
 /// run the widget, `false` when it should exit.
 pub fn handle_launch() -> bool {
     if cfg!(debug_assertions) {
         return true;
+    }
+    if is_packaged() {
+        return !instance_running();
     }
     let (Ok(current), Some(installed)) = (std::env::current_exe(), installed_path()) else {
         return true;
@@ -271,6 +287,11 @@ mod tests {
     fn installed_copy_runs_once() {
         assert_eq!(plan(true, Some(true), false), Plan::RunHere);
         assert_eq!(plan(true, Some(true), true), Plan::AlreadyRunning);
+    }
+
+    #[test]
+    fn unpackaged_test_binary_reports_not_packaged() {
+        assert!(!is_packaged());
     }
 
     #[test]
