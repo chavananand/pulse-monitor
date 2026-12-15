@@ -20,6 +20,7 @@ impl SystemTelemetrySource {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_parts(
         cpu: CpuCollector,
         gpu: Box<dyn GpuProvider>,
@@ -42,6 +43,10 @@ impl TelemetrySource for SystemTelemetrySource {
             gpu: self.gpu.sample(),
             memory: self.memory.sample(),
         }
+    }
+
+    fn reset_baselines(&mut self) {
+        self.cpu.reset_baseline();
     }
 }
 

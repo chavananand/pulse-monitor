@@ -1,6 +1,6 @@
 //! Frameless, focus-free, DPI-aware Windows 11 widget window and message loop.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -19,38 +19,40 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenuEx, TranslateMessage, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
-use crate::hardware::TelemetrySource;
-use crate::hardware::mock::MockHardwareSource;
-use crate::monitoring::MonitorState;
+use crate::hardware::SystemTelemetrySource;
+use crate::monitoring::poller::TelemetryPoller;
+use crate::monitoring::{MonitorState, TelemetryCache};
 use crate::platform::acrylic;
 use crate::settings::AppConfig;
 use crate::ui::animator::UiAnimator;
 use crate::ui::renderer::D2DRenderer;
 use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, WIDGET_WIDTH};
 
-const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 const ANIM_FRAME_MS: u32 = 16;
+const WM_APP_TELEMETRY: u32 = WM_APP + 1;
 
 const MENU_TOGGLE_VIEW: u32 = 1001;
-const MENU_EXIT: u32 = 1002;
+const MENU_TOGGLE_PAUSE: u32 = 1002;
+const MENU_EXIT: u32 = 1003;
 
 struct WidgetApp {
     hwnd: HWND,
     dpi: f32,
     acrylic_active: bool,
     expanded: bool,
-    source: MockHardwareSource,
+    cache: TelemetryCache,
+    poller: Option<TelemetryPoller>,
     monitor: MonitorState,
     animator: UiAnimator,
     renderer: D2DRenderer,
@@ -69,6 +71,7 @@ impl WidgetApp {
     fn now_ms(&self) -> u64 {
         self.start_time.elapsed().as_millis() as u64
     }
+
     fn logical_height(&self) -> f32 {
         let p = self.animator.expand_progress();
         COMPACT_HEIGHT + (EXPANDED_HEIGHT - COMPACT_HEIGHT) * p
@@ -108,13 +111,19 @@ impl WidgetApp {
         }
     }
 
+    fn is_paused(&self) -> bool {
+        self.poller.as_ref().is_some_and(TelemetryPoller::is_paused)
+    }
+
     fn render(&mut self) {
         self.sync_window_size_if_needed();
         let logical_h = self.logical_height();
+        let paused = self.is_paused();
         let _ = self.renderer.render(
             &self.monitor,
             &self.animator,
             self.acrylic_active,
+            paused,
             logical_h,
         );
     }
@@ -137,12 +146,17 @@ impl WidgetApp {
         }
     }
 
-    fn sample_and_animate(&mut self) {
-        let now = self.now_ms();
-        let snap = self.source.sample();
-        self.monitor.update(snap.clone());
-        self.animator.set_snapshot(&snap, now);
-        self.ensure_anim_timer();
+    fn on_telemetry_ready(&mut self) {
+        // Clone state under brief mutex lock, then release before animating/rendering.
+        let latest = self.cache.snapshot_clone();
+        self.monitor = latest;
+        if self.monitor.initialized {
+            let now = self.now_ms();
+            self.animator.set_snapshot(&self.monitor.snapshot, now);
+            if self.animator.is_animating() {
+                self.ensure_anim_timer();
+            }
+        }
         self.render();
     }
 
@@ -151,6 +165,17 @@ impl WidgetApp {
         self.expanded = !self.expanded;
         self.animator.set_expanded(self.expanded, now);
         self.ensure_anim_timer();
+        self.render();
+    }
+
+    fn toggle_paused(&mut self) {
+        if let Some(poller) = self.poller.as_ref() {
+            if poller.is_paused() {
+                poller.resume();
+            } else {
+                poller.pause();
+            }
+        }
         self.render();
     }
 
@@ -171,6 +196,20 @@ impl WidgetApp {
                 MENU_TOGGLE_VIEW as usize,
                 w!("Expanded View"),
             );
+
+            let pause_flags = MF_STRING
+                | if self.is_paused() {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(
+                menu,
+                pause_flags,
+                MENU_TOGGLE_PAUSE as usize,
+                w!("Pause Polling"),
+            );
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
 
@@ -187,10 +226,13 @@ impl WidgetApp {
             );
             let _ = DestroyMenu(menu);
 
-            if cmd.0 as u32 == MENU_TOGGLE_VIEW {
-                self.toggle_expanded();
-            } else if cmd.0 as u32 == MENU_EXIT {
-                let _ = DestroyWindow(self.hwnd);
+            match cmd.0 as u32 {
+                MENU_TOGGLE_VIEW => self.toggle_expanded(),
+                MENU_TOGGLE_PAUSE => self.toggle_paused(),
+                MENU_EXIT => {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                _ => {}
             }
         }
     }
@@ -260,24 +302,23 @@ pub fn run(config: AppConfig) -> Result<()> {
         let acrylic_active = acrylic::configure_backdrop(hwnd);
         let renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
 
-        let mut source = MockHardwareSource::new();
-        let mut monitor = MonitorState::default();
-        // Prime sparkline history so expanded view displays a full-width curve immediately.
-        for _ in 0..crate::monitoring::SPARKLINE_CAPACITY {
-            monitor.update(source.sample());
-        }
-        let start_time = Instant::now();
-        let mut animator = UiAnimator::new(expanded);
-        animator.set_snapshot(&monitor.snapshot, 0);
+        let hwnd_raw = hwnd.0 as usize;
+        let poll_interval = Duration::from_millis(config.poll_interval_ms);
+        let poller = TelemetryPoller::spawn(SystemTelemetrySource::new, poll_interval, move || {
+            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let _ = PostMessageW(Some(target), WM_APP_TELEMETRY, WPARAM(0), LPARAM(0));
+        });
+        let cache = poller.cache();
 
         let app = Box::new(WidgetApp {
             hwnd,
             dpi,
             acrylic_active,
             expanded,
-            source,
-            monitor,
-            animator,
+            cache,
+            poller: Some(poller),
+            monitor: MonitorState::default(),
+            animator: UiAnimator::new(expanded),
             renderer,
             anim_timer_running: false,
             dragging: false,
@@ -287,17 +328,14 @@ pub fn run(config: AppConfig) -> Result<()> {
             drag_start_win_pos: POINT::default(),
             last_phys_w: phys_w,
             last_phys_h: phys_h,
-            start_time,
+            start_time: Instant::now(),
         });
 
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
 
-        // Start polling timer and animate initial bar fill
-        SetTimer(Some(hwnd), TIMER_POLL, config.poll_interval_ms as u32, None);
-        (*app_ptr).ensure_anim_timer();
+        // Render subtle loading state immediately while background thread initializes sensors.
         (*app_ptr).render();
-
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg = MSG::default();
@@ -347,28 +385,26 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
-            WM_NCHITTEST => {
-                // Keep client hit-testing uniform; dragging is handled manually with SWP_NOACTIVATE.
-                LRESULT(1) // HTCLIENT
-            }
+            WM_NCHITTEST => LRESULT(1), // HTCLIENT
 
             WM_PAINT => {
                 app.render();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
+            WM_APP_TELEMETRY => {
+                app.on_telemetry_ready();
+                LRESULT(0)
+            }
+
             WM_TIMER => {
-                match wparam.0 {
-                    TIMER_POLL => app.sample_and_animate(),
-                    TIMER_ANIM => {
-                        let now = app.now_ms();
-                        let still_running = app.animator.advance(now);
-                        app.render();
-                        if !still_running {
-                            app.stop_anim_timer();
-                        }
+                if wparam.0 == TIMER_ANIM {
+                    let now = app.now_ms();
+                    let still_running = app.animator.advance(now);
+                    app.render();
+                    if !still_running {
+                        app.stop_anim_timer();
                     }
-                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -503,8 +539,10 @@ unsafe extern "system" fn wnd_proc(
             }
 
             WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), TIMER_POLL);
                 app.stop_anim_timer();
+                if let Some(mut poller) = app.poller.take() {
+                    poller.stop();
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
                 PostQuitMessage(0);

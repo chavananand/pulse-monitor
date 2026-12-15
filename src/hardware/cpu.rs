@@ -116,6 +116,12 @@ impl PdhPerformanceCounter {
         }
     }
 
+    fn reprime(&mut self) {
+        unsafe {
+            self.primed = PdhCollectQueryData(self.query) == 0;
+        }
+    }
+
     fn sample_performance_pct(&mut self) -> Option<f64> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
@@ -175,6 +181,13 @@ impl CpuCollector {
             prev_times,
             pdh_perf,
             supplemental,
+        }
+    }
+
+    pub fn reset_baseline(&mut self) {
+        self.prev_times = CpuTimesSnapshot::capture();
+        if let Some(pdh) = self.pdh_perf.as_mut() {
+            pdh.reprime();
         }
     }
 

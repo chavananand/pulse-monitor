@@ -43,7 +43,6 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, Result, w};
 use windows_numerics::Vector2;
 
-use crate::hardware::HardwareSnapshot;
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
@@ -198,6 +197,7 @@ impl D2DRenderer {
         state: &MonitorState,
         animator: &UiAnimator,
         acrylic_active: bool,
+        paused: bool,
         logical_height: f32,
     ) -> Result<()> {
         unsafe {
@@ -243,7 +243,7 @@ impl D2DRenderer {
                 .DrawRoundedRectangle(&border_rect, &self.brushes.outer_border, 1.0, None);
 
             // 2. Header
-            self.draw_header(animator.toggle_hover(), expand)?;
+            self.draw_header(animator.toggle_hover(), expand, state.initialized, paused)?;
 
             // 3. Three primary metric sections
             let card_h =
@@ -254,7 +254,6 @@ impl D2DRenderer {
             let y_gpu = y_cpu + card_h + SECTION_GAP;
             let y_ram = y_gpu + card_h + SECTION_GAP;
 
-            let snap = &state.snapshot;
             let cpu_layout = CardLayout {
                 y: y_cpu,
                 w: card_w,
@@ -269,9 +268,9 @@ impl D2DRenderer {
                 y: y_ram,
                 ..cpu_layout
             };
-            self.draw_cpu_section(snap, animator, cpu_layout, &state.cpu_history)?;
-            self.draw_gpu_section(snap, animator, gpu_layout, &state.gpu_history)?;
-            self.draw_ram_section(snap, animator, ram_layout, &state.ram_history)?;
+            self.draw_cpu_section(state, animator, cpu_layout)?;
+            self.draw_gpu_section(state, animator, gpu_layout)?;
+            self.draw_ram_section(state, animator, ram_layout)?;
 
             self.d2d_ctx.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -280,9 +279,15 @@ impl D2DRenderer {
         }
     }
 
-    unsafe fn draw_header(&mut self, toggle_hover: f32, expand: f32) -> Result<()> {
+    unsafe fn draw_header(
+        &mut self,
+        toggle_hover: f32,
+        expand: f32,
+        initialized: bool,
+        paused: bool,
+    ) -> Result<()> {
         unsafe {
-            // Subtle live indicator dot
+            // Subtle status indicator dot (mint when live, amber when paused, muted while sampling)
             let dot_center = Vector2 {
                 x: OUTER_PAD_X + 3.0,
                 y: OUTER_PAD_TOP + 10.0,
@@ -292,7 +297,14 @@ impl D2DRenderer {
                 radiusX: 2.5,
                 radiusY: 2.5,
             };
-            self.d2d_ctx.FillEllipse(&dot, &self.brushes.live_dot);
+            let dot_brush = if paused {
+                &self.brushes.warn_accent
+            } else if initialized {
+                &self.brushes.live_dot
+            } else {
+                &self.brushes.text_muted
+            };
+            self.d2d_ctx.FillEllipse(&dot, dot_brush);
 
             // Minimal wordmark
             self.draw_text(
@@ -429,12 +441,13 @@ impl D2DRenderer {
 
     unsafe fn draw_cpu_section(
         &mut self,
-        snap: &HardwareSnapshot,
+        state: &MonitorState,
         animator: &UiAnimator,
         layout: CardLayout,
-        history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
         let CardLayout { y, w, h, expand } = layout;
+        let snap = &state.snapshot;
+        let initialized = state.initialized;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -455,16 +468,20 @@ impl D2DRenderer {
 
             // Temperature inline next to CPU label
             self.scratch_str.clear();
-            match snap.cpu.temperature_c {
-                Some(t) => {
-                    let _ = write!(self.scratch_str, "{:.0}°C", t);
-                }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            let temp_brush = if snap.cpu.temperature_c.is_some() {
-                self.brushes.text_secondary.clone()
-            } else {
+            let temp_brush = if !initialized {
+                self.scratch_str.push_str("Sampling…");
                 self.brushes.text_muted.clone()
+            } else {
+                match snap.cpu.temperature_c {
+                    Some(t) => {
+                        let _ = write!(self.scratch_str, "{:.0}°C", t);
+                        self.brushes.text_secondary.clone()
+                    }
+                    None => {
+                        self.scratch_str.push_str("N/A");
+                        self.brushes.text_muted.clone()
+                    }
+                }
             };
             self.draw_scratch_text(
                 inner_x + 34.0,
@@ -477,18 +494,22 @@ impl D2DRenderer {
             )?;
 
             // Utilization % right-aligned
-            let anim_pct = animator.cpu_pct();
+            let anim_pct = if initialized { animator.cpu_pct() } else { 0.0 };
             self.scratch_str.clear();
-            match snap.cpu.utilization_pct {
-                Some(_) => {
-                    let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            let val_brush = if snap.cpu.utilization_pct.is_some() {
-                self.brushes.text_primary.clone()
-            } else {
+            let val_brush = if !initialized {
+                self.scratch_str.push_str("···");
                 self.brushes.text_muted.clone()
+            } else {
+                match snap.cpu.utilization_pct {
+                    Some(_) => {
+                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
+                        self.brushes.text_primary.clone()
+                    }
+                    None => {
+                        self.scratch_str.push_str("N/A");
+                        self.brushes.text_muted.clone()
+                    }
+                }
             };
             self.draw_scratch_text(
                 inner_x + inner_w - 64.0,
@@ -514,15 +535,20 @@ impl D2DRenderer {
 
             if expand > 0.25 {
                 let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
-                let label = snap.cpu.name.as_deref().unwrap_or("Processor");
+                let label = if initialized {
+                    snap.cpu.name.as_deref().unwrap_or("Processor")
+                } else {
+                    "Initializing sensors…"
+                };
                 self.draw_expanded_details(
                     inner_x,
                     y + 36.0,
                     inner_w,
+                    initialized,
                     label,
                     snap.cpu.clock_mhz,
                     snap.cpu.power_watts,
-                    history,
+                    &state.cpu_history,
                     accent_color,
                     alpha,
                 )?;
@@ -534,12 +560,13 @@ impl D2DRenderer {
 
     unsafe fn draw_gpu_section(
         &mut self,
-        snap: &HardwareSnapshot,
+        state: &MonitorState,
         animator: &UiAnimator,
         layout: CardLayout,
-        history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
         let CardLayout { y, w, h, expand } = layout;
+        let snap = &state.snapshot;
+        let initialized = state.initialized;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -560,23 +587,30 @@ impl D2DRenderer {
 
             // Temp + VRAM inline
             self.scratch_str.clear();
-            match snap.gpu.temperature_c {
-                Some(t) => {
-                    let _ = write!(self.scratch_str, "{:.0}°C", t);
-                }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            match (snap.gpu.vram_used_gb(), snap.gpu.vram_total_gb()) {
-                (Some(u), Some(tot)) => {
-                    let _ = write!(self.scratch_str, "  ·  {:.1} / {:.0} GB", u, tot);
-                }
-                _ => self.scratch_str.push_str("  ·  N/A"),
-            }
-            let meta_brush = if snap.gpu.temperature_c.is_some() || snap.gpu.vram_total_mb.is_some()
-            {
-                self.brushes.text_secondary.clone()
-            } else {
+            let meta_brush = if !initialized {
+                self.scratch_str.push_str("Sampling…");
                 self.brushes.text_muted.clone()
+            } else {
+                match snap.gpu.temperature_c {
+                    Some(t) => {
+                        let _ = write!(self.scratch_str, "{:.0}°C", t);
+                    }
+                    None => self.scratch_str.push_str("N/A"),
+                }
+                match (snap.gpu.vram_used_gb(), snap.gpu.vram_total_gb()) {
+                    (Some(u), Some(tot)) => {
+                        let _ = write!(self.scratch_str, "  ·  {:.1} / {:.0} GB", u, tot);
+                    }
+                    (None, Some(tot)) => {
+                        let _ = write!(self.scratch_str, "  ·  N/A / {:.0} GB", tot);
+                    }
+                    _ => self.scratch_str.push_str("  ·  N/A"),
+                }
+                if snap.gpu.temperature_c.is_some() || snap.gpu.vram_total_mb.is_some() {
+                    self.brushes.text_secondary.clone()
+                } else {
+                    self.brushes.text_muted.clone()
+                }
             };
             self.draw_scratch_text(
                 inner_x + 34.0,
@@ -588,18 +622,22 @@ impl D2DRenderer {
                 true,
             )?;
 
-            let anim_pct = animator.gpu_pct();
+            let anim_pct = if initialized { animator.gpu_pct() } else { 0.0 };
             self.scratch_str.clear();
-            match snap.gpu.utilization_pct {
-                Some(_) => {
-                    let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            let val_brush = if snap.gpu.utilization_pct.is_some() {
-                self.brushes.text_primary.clone()
-            } else {
+            let val_brush = if !initialized {
+                self.scratch_str.push_str("···");
                 self.brushes.text_muted.clone()
+            } else {
+                match snap.gpu.utilization_pct {
+                    Some(_) => {
+                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
+                        self.brushes.text_primary.clone()
+                    }
+                    None => {
+                        self.scratch_str.push_str("N/A");
+                        self.brushes.text_muted.clone()
+                    }
+                }
             };
             self.draw_scratch_text(
                 inner_x + inner_w - 64.0,
@@ -625,15 +663,20 @@ impl D2DRenderer {
 
             if expand > 0.25 {
                 let alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0);
-                let label = snap.gpu.name.as_deref().unwrap_or("Graphics Adapter");
+                let label = if initialized {
+                    snap.gpu.name.as_deref().unwrap_or("Graphics Adapter")
+                } else {
+                    "Initializing sensors…"
+                };
                 self.draw_expanded_details(
                     inner_x,
                     y + 36.0,
                     inner_w,
+                    initialized,
                     label,
                     snap.gpu.clock_mhz,
                     snap.gpu.power_watts,
-                    history,
+                    &state.gpu_history,
                     accent_color,
                     alpha,
                 )?;
@@ -645,12 +688,13 @@ impl D2DRenderer {
 
     unsafe fn draw_ram_section(
         &mut self,
-        snap: &HardwareSnapshot,
+        state: &MonitorState,
         animator: &UiAnimator,
         layout: CardLayout,
-        history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
         let CardLayout { y, w, h, expand } = layout;
+        let snap = &state.snapshot;
+        let initialized = state.initialized;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -670,16 +714,20 @@ impl D2DRenderer {
             )?;
 
             self.scratch_str.clear();
-            match (snap.memory.used_gb(), snap.memory.total_gb()) {
-                (Some(u), Some(tot)) => {
-                    let _ = write!(self.scratch_str, "{:.1} / {:.0} GB", u, tot);
-                }
-                _ => self.scratch_str.push_str("N/A"),
-            }
-            let meta_brush = if snap.memory.total_mb.is_some() {
-                self.brushes.text_secondary.clone()
-            } else {
+            let meta_brush = if !initialized {
+                self.scratch_str.push_str("Sampling…");
                 self.brushes.text_muted.clone()
+            } else {
+                match (snap.memory.used_gb(), snap.memory.total_gb()) {
+                    (Some(u), Some(tot)) => {
+                        let _ = write!(self.scratch_str, "{:.1} / {:.0} GB", u, tot);
+                        self.brushes.text_secondary.clone()
+                    }
+                    _ => {
+                        self.scratch_str.push_str("N/A");
+                        self.brushes.text_muted.clone()
+                    }
+                }
             };
             self.draw_scratch_text(
                 inner_x + 36.0,
@@ -691,18 +739,22 @@ impl D2DRenderer {
                 true,
             )?;
 
-            let anim_pct = animator.ram_pct();
+            let anim_pct = if initialized { animator.ram_pct() } else { 0.0 };
             self.scratch_str.clear();
-            match snap.memory.utilization_pct {
-                Some(_) => {
-                    let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
-                }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            let val_brush = if snap.memory.utilization_pct.is_some() {
-                self.brushes.text_primary.clone()
-            } else {
+            let val_brush = if !initialized {
+                self.scratch_str.push_str("···");
                 self.brushes.text_muted.clone()
+            } else {
+                match snap.memory.utilization_pct {
+                    Some(_) => {
+                        let _ = write!(self.scratch_str, "{:.0}%", anim_pct);
+                        self.brushes.text_primary.clone()
+                    }
+                    None => {
+                        self.scratch_str.push_str("N/A");
+                        self.brushes.text_muted.clone()
+                    }
+                }
             };
             self.draw_scratch_text(
                 inner_x + inner_w - 64.0,
@@ -733,8 +785,13 @@ impl D2DRenderer {
                 let detail_brush = self.brushes.scratch.clone();
                 detail_brush.SetColor(&detail_color);
 
+                let left_label = if initialized {
+                    "Physical Memory"
+                } else {
+                    "Initializing sensors…"
+                };
                 self.draw_text(
-                    "Physical Memory",
+                    left_label,
                     inner_x,
                     y + 36.0,
                     140.0,
@@ -745,12 +802,16 @@ impl D2DRenderer {
                 )?;
 
                 self.scratch_str.clear();
-                match (snap.memory.used_gb(), snap.memory.total_gb()) {
-                    (Some(u), Some(tot)) => {
-                        let free = (tot - u).max(0.0);
-                        let _ = write!(self.scratch_str, "{:.1} GB free", free);
+                if !initialized {
+                    self.scratch_str.push_str("···");
+                } else {
+                    match (snap.memory.used_gb(), snap.memory.total_gb()) {
+                        (Some(u), Some(tot)) => {
+                            let free = (tot - u).max(0.0);
+                            let _ = write!(self.scratch_str, "{:.1} GB free", free);
+                        }
+                        _ => self.scratch_str.push_str("N/A"),
                     }
-                    _ => self.scratch_str.push_str("N/A"),
                 }
                 self.draw_scratch_text(
                     inner_x + inner_w - 110.0,
@@ -767,7 +828,7 @@ impl D2DRenderer {
                     y + 53.0,
                     inner_w,
                     19.0,
-                    history,
+                    &state.ram_history,
                     accent_color,
                     alpha,
                 )?;
@@ -783,6 +844,7 @@ impl D2DRenderer {
         x: f32,
         y: f32,
         w: f32,
+        initialized: bool,
         chip_name: &str,
         clock_mhz: Option<u32>,
         power_watts: Option<f32>,
@@ -812,21 +874,25 @@ impl D2DRenderer {
             scratch_brush.SetColor(&right_color);
 
             self.scratch_str.clear();
-            match clock_mhz {
-                Some(mhz) if mhz >= 1000 => {
-                    let _ = write!(self.scratch_str, "{:.2} GHz", mhz as f32 / 1000.0);
+            if !initialized {
+                self.scratch_str.push_str("···");
+            } else {
+                match clock_mhz {
+                    Some(mhz) if mhz >= 1000 => {
+                        let _ = write!(self.scratch_str, "{:.2} GHz", mhz as f32 / 1000.0);
+                    }
+                    Some(mhz) => {
+                        let _ = write!(self.scratch_str, "{} MHz", mhz);
+                    }
+                    None => self.scratch_str.push_str("N/A"),
                 }
-                Some(mhz) => {
-                    let _ = write!(self.scratch_str, "{} MHz", mhz);
+                self.scratch_str.push_str("  ·  ");
+                match power_watts {
+                    Some(w) => {
+                        let _ = write!(self.scratch_str, "{:.0} W", w);
+                    }
+                    None => self.scratch_str.push_str("N/A"),
                 }
-                None => self.scratch_str.push_str("N/A"),
-            }
-            self.scratch_str.push_str("  ·  ");
-            match power_watts {
-                Some(w) => {
-                    let _ = write!(self.scratch_str, "{:.0} W", w);
-                }
-                None => self.scratch_str.push_str("N/A"),
             }
             self.draw_scratch_text(
                 x + w - 116.0,
@@ -857,6 +923,19 @@ impl D2DRenderer {
         unsafe {
             let count = history.write_ordered(&mut self.spark_buf);
             if count < 2 {
+                let mut base_color = Palette::TRACK_BG;
+                base_color.a *= alpha;
+                self.brushes.scratch.SetColor(&base_color);
+                self.d2d_ctx.DrawLine(
+                    Vector2 { x, y: y + h - 1.0 },
+                    Vector2 {
+                        x: x + w,
+                        y: y + h - 1.0,
+                    },
+                    &self.brushes.scratch,
+                    1.0,
+                    Some(&self.round_stroke),
+                );
                 return Ok(());
             }
 

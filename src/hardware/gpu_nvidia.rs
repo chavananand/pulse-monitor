@@ -1,10 +1,7 @@
 //! NVIDIA GPU monitoring via dynamic NVML loading (`nvml-wrapper`).
 
-use std::ffi::OsStr;
-
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-use nvml_wrapper::error::NvmlError;
 
 use super::GpuMetrics;
 use super::gpu::GpuProvider;
@@ -37,9 +34,12 @@ impl NvidiaGpuProvider {
     }
 
     /// Loads NVML from an explicit library path (useful for testing missing-DLL handling).
-    pub fn try_from_lib_path(path: &OsStr) -> Result<Self, NvmlError> {
+    #[cfg(test)]
+    pub fn try_from_lib_path(
+        path: &std::ffi::OsStr,
+    ) -> Result<Self, nvml_wrapper::error::NvmlError> {
         let nvml = Nvml::builder().lib_path(path).init()?;
-        Self::from_nvml(nvml).ok_or(NvmlError::NotFound)
+        Self::from_nvml(nvml).ok_or(nvml_wrapper::error::NvmlError::NotFound)
     }
 
     fn from_nvml(nvml: Nvml) -> Option<Self> {
@@ -114,7 +114,9 @@ mod tests {
 
     #[test]
     fn missing_nvml_library_fails_gracefully_without_panic() {
-        let err = NvidiaGpuProvider::try_from_lib_path(OsStr::new("nonexistent_nvml_12345.dll"));
+        let err = NvidiaGpuProvider::try_from_lib_path(std::ffi::OsStr::new(
+            "nonexistent_nvml_12345.dll",
+        ));
         assert!(err.is_err());
     }
 

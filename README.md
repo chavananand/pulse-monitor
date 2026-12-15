@@ -24,7 +24,7 @@ A minimal, low-overhead Windows 11 desktop performance widget built in Rust.
 - [x] **Stage 1:** Evaluate stack, define architecture, initialize repository
 - [x] **Stage 2:** Build visual widget with mock hardware data (compact & expanded views, glass styling)
 - [x] **Stage 3:** Implement CPU, RAM, and GPU hardware monitoring providers
-- [ ] **Stage 4:** Integrate real hardware readings into the UI via decoupled polling cache
+- [x] **Stage 4:** Integrate real hardware readings into the UI via decoupled polling cache
 - [ ] **Stage 5:** Desktop behavior & settings (tray icon, click-through, opacity, autostart, position persistence)
 - [ ] **Stage 6:** Profile CPU/RAM usage, optimize, and package
 
