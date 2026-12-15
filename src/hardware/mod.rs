@@ -2,7 +2,23 @@
 //!
 //! Kept strictly independent of UI and Windows shell integrations.
 
+#[allow(dead_code)]
+pub mod cpu;
+#[allow(dead_code)]
+pub mod gpu;
+#[allow(dead_code)]
+pub mod gpu_amd;
+#[allow(dead_code)]
+pub mod gpu_nvidia;
+#[allow(dead_code)]
+pub mod memory;
+#[allow(dead_code)]
 pub mod mock;
+#[allow(dead_code)]
+pub mod system;
+
+#[allow(unused_imports)]
+pub use system::SystemTelemetrySource;
 
 /// Point-in-time hardware telemetry snapshot.
 /// Unavailable sensors are represented as `None` and rendered as `N/A`.

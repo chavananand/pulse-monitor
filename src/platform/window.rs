@@ -4,33 +4,33 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenuEx, TranslateMessage, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{w, PCWSTR, Result};
+use windows::core::{PCWSTR, Result, w};
 
-use crate::hardware::mock::MockHardwareSource;
 use crate::hardware::TelemetrySource;
+use crate::hardware::mock::MockHardwareSource;
 use crate::monitoring::MonitorState;
 use crate::platform::acrylic;
 use crate::settings::AppConfig;
@@ -111,9 +111,12 @@ impl WidgetApp {
     fn render(&mut self) {
         self.sync_window_size_if_needed();
         let logical_h = self.logical_height();
-        let _ = self
-            .renderer
-            .render(&self.monitor, &self.animator, self.acrylic_active, logical_h);
+        let _ = self.renderer.render(
+            &self.monitor,
+            &self.animator,
+            self.acrylic_active,
+            logical_h,
+        );
     }
 
     fn ensure_anim_timer(&mut self) {
@@ -156,8 +159,18 @@ impl WidgetApp {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let view_flags = MF_STRING | if self.expanded { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, view_flags, MENU_TOGGLE_VIEW as usize, w!("Expanded View"));
+            let view_flags = MF_STRING
+                | if self.expanded {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let _ = AppendMenuW(
+                menu,
+                view_flags,
+                MENU_TOGGLE_VIEW as usize,
+                w!("Expanded View"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
 
@@ -211,7 +224,8 @@ pub fn run(config: AppConfig) -> Result<()> {
         let init_h = (initial_logical_h * sys_dpi / 96.0).round() as i32;
         let (init_x, init_y) = default_top_right_position(init_w, sys_dpi);
 
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+        let ex_style =
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,

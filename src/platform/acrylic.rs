@@ -2,12 +2,12 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+    DwmIsCompositionEnabled, DwmSetWindowAttribute,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::core::w;
@@ -16,7 +16,10 @@ use windows::core::w;
 /// Returns `true` if system Acrylic is active, or `false` to use the opaque-tinted glass fallback.
 pub fn configure_backdrop(hwnd: HWND) -> bool {
     unsafe {
-        if !DwmIsCompositionEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+        if !DwmIsCompositionEnabled()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
             return false;
         }
 

@@ -6,6 +6,7 @@ description = "Minimal, low-overhead Windows 11 desktop performance widget"
 license = "MIT"
 
 [dependencies]
+nvml-wrapper = "0.13.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -19,7 +20,11 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

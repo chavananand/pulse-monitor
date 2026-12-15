@@ -5,51 +5,60 @@ use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
     ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED,
-    D3D11_SDK_VERSION, ID3D11Device,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE,
-    IDWriteFactory, IDWriteTextFormat, IDWriteTypography,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{w, Interface, Result};
+use windows::core::{Interface, Result, w};
 use windows_numerics::Vector2;
 
 use crate::hardware::HardwareSnapshot;
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
-    self, Palette, CARD_RADIUS, COMPACT_CARD_HEIGHT, EXPANDED_CARD_HEIGHT, HIGH_LOAD_THRESHOLD,
-    OUTER_PAD_TOP, OUTER_PAD_X, SECTION_GAP, SECTION_TOP_Y, WIDGET_WIDTH, WINDOW_CORNER_RADIUS,
+    self, CARD_RADIUS, COMPACT_CARD_HEIGHT, EXPANDED_CARD_HEIGHT, HIGH_LOAD_THRESHOLD,
+    OUTER_PAD_TOP, OUTER_PAD_X, Palette, SECTION_GAP, SECTION_TOP_Y, WIDGET_WIDTH,
+    WINDOW_CORNER_RADIUS,
 };
+
+#[derive(Clone, Copy)]
+struct CardLayout {
+    y: f32,
+    w: f32,
+    h: f32,
+    expand: f32,
+}
 
 struct Brushes {
     backdrop_acrylic: ID2D1SolidColorBrush,
@@ -131,7 +140,8 @@ impl D2DRenderer {
                 Flags: 0,
             };
 
-            let swap_chain = dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
+            let swap_chain =
+                dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?;
             dcomp_visual.SetContent(&swap_chain)?;
             dcomp_target.SetRoot(&dcomp_visual)?;
             dcomp_device.Commit()?;
@@ -144,8 +154,7 @@ impl D2DRenderer {
                 lineJoin: D2D1_LINE_JOIN_ROUND,
                 ..Default::default()
             };
-            let round_stroke =
-                ID2D1Factory::CreateStrokeStyle(&d2d_factory, &stroke_props, None)?;
+            let round_stroke = ID2D1Factory::CreateStrokeStyle(&d2d_factory, &stroke_props, None)?;
 
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let brushes = create_brushes(&d2d_ctx)?;
@@ -246,9 +255,23 @@ impl D2DRenderer {
             let y_ram = y_gpu + card_h + SECTION_GAP;
 
             let snap = &state.snapshot;
-            self.draw_cpu_section(snap, animator, y_cpu, card_w, card_h, expand, &state.cpu_history)?;
-            self.draw_gpu_section(snap, animator, y_gpu, card_w, card_h, expand, &state.gpu_history)?;
-            self.draw_ram_section(snap, animator, y_ram, card_w, card_h, expand, &state.ram_history)?;
+            let cpu_layout = CardLayout {
+                y: y_cpu,
+                w: card_w,
+                h: card_h,
+                expand,
+            };
+            let gpu_layout = CardLayout {
+                y: y_gpu,
+                ..cpu_layout
+            };
+            let ram_layout = CardLayout {
+                y: y_ram,
+                ..cpu_layout
+            };
+            self.draw_cpu_section(snap, animator, cpu_layout, &state.cpu_history)?;
+            self.draw_gpu_section(snap, animator, gpu_layout, &state.gpu_history)?;
+            self.draw_ram_section(snap, animator, ram_layout, &state.ram_history)?;
 
             self.d2d_ctx.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -297,7 +320,8 @@ impl D2DRenderer {
                     radiusX: 5.0,
                     radiusY: 5.0,
                 };
-                self.d2d_ctx.FillRoundedRectangle(&pill, &self.brushes.hover_pill);
+                self.d2d_ctx
+                    .FillRoundedRectangle(&pill, &self.brushes.hover_pill);
             }
 
             // Vector chevron that smoothly flips from down (compact) to up (expanded)
@@ -354,7 +378,8 @@ impl D2DRenderer {
                 radiusX: CARD_RADIUS,
                 radiusY: CARD_RADIUS,
             };
-            self.d2d_ctx.FillRoundedRectangle(&rr, &self.brushes.card_bg);
+            self.d2d_ctx
+                .FillRoundedRectangle(&rr, &self.brushes.card_bg);
             self.d2d_ctx
                 .DrawRoundedRectangle(&rr, &self.brushes.card_border, 1.0, None);
         }
@@ -381,7 +406,8 @@ impl D2DRenderer {
                 radiusX: r,
                 radiusY: r,
             };
-            self.d2d_ctx.FillRoundedRectangle(&track, &self.brushes.track_bg);
+            self.d2d_ctx
+                .FillRoundedRectangle(&track, &self.brushes.track_bg);
 
             let clamped = pct.clamp(0.0, 100.0);
             if clamped > 0.4 {
@@ -405,12 +431,10 @@ impl D2DRenderer {
         &mut self,
         snap: &HardwareSnapshot,
         animator: &UiAnimator,
-        y: f32,
-        w: f32,
-        h: f32,
-        expand: f32,
+        layout: CardLayout,
         history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
+        let CardLayout { y, w, h, expand } = layout;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -512,12 +536,10 @@ impl D2DRenderer {
         &mut self,
         snap: &HardwareSnapshot,
         animator: &UiAnimator,
-        y: f32,
-        w: f32,
-        h: f32,
-        expand: f32,
+        layout: CardLayout,
         history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
+        let CardLayout { y, w, h, expand } = layout;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -625,12 +647,10 @@ impl D2DRenderer {
         &mut self,
         snap: &HardwareSnapshot,
         animator: &UiAnimator,
-        y: f32,
-        w: f32,
-        h: f32,
-        expand: f32,
+        layout: CardLayout,
         history: &RingHistory<SPARKLINE_CAPACITY>,
     ) -> Result<()> {
+        let CardLayout { y, w, h, expand } = layout;
         unsafe {
             let x = OUTER_PAD_X;
             self.draw_card_frame(x, y, w, h);
@@ -873,9 +893,9 @@ impl D2DRenderer {
                 startPoint: Vector2 { x, y },
                 endPoint: Vector2 { x, y: bottom_y },
             };
-            let fill_brush = self
-                .d2d_ctx
-                .CreateLinearGradientBrush(&grad_props, None, &stop_coll)?;
+            let fill_brush =
+                self.d2d_ctx
+                    .CreateLinearGradientBrush(&grad_props, None, &stop_coll)?;
 
             // Build smoothed stroke + closed fill geometries
             let line_geo = self.d2d_factory.CreatePathGeometry()?;
@@ -974,12 +994,9 @@ impl D2DRenderer {
         self.scratch_utf16.extend(self.scratch_str.encode_utf16());
 
         unsafe {
-            let layout = self.dwrite_factory.CreateTextLayout(
-                &self.scratch_utf16,
-                format,
-                max_w,
-                max_h,
-            )?;
+            let layout =
+                self.dwrite_factory
+                    .CreateTextLayout(&self.scratch_utf16, format, max_w, max_h)?;
             if tabular {
                 layout.SetTypography(
                     &self.styles.tabular,
@@ -1015,10 +1032,10 @@ unsafe fn create_d3d_device() -> Result<ID3D11Device> {
             None,
             None,
         );
-        if hw.is_ok() {
-            if let Some(dev) = device {
-                return Ok(dev);
-            }
+        if hw.is_ok()
+            && let Some(dev) = device
+        {
+            return Ok(dev);
         }
         let mut warp_device = None;
         D3D11CreateDevice(
@@ -1125,12 +1142,36 @@ unsafe fn create_text_styles(dwrite: &IDWriteFactory) -> Result<TextStyles> {
             Ok(fmt)
         };
 
-        let header = make_fmt(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let section_label = make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let inline_meta = make_fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let value_right = make_fmt(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        let detail_left = make_fmt(10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let detail_right = make_fmt(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let header = make_fmt(
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let section_label = make_fmt(
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let inline_meta = make_fmt(
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let value_right = make_fmt(
+            14.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let detail_left = make_fmt(
+            10.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let detail_right = make_fmt(
+            10.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
 
         let tabular: IDWriteTypography = dwrite.CreateTypography()?;
         tabular.AddFontFeature(DWRITE_FONT_FEATURE {
