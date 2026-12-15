@@ -1,34 +1,38 @@
-//! Visual design tokens: "pulse lines" on dark glass.
+//! Visual design tokens: "pulse lines" on glass.
 //!
-//! Three open rows (no cards) on one acrylic plate. Each row is a quiet label, a large
-//! light numeral, and a live trace of its recent history. Color is information, not
-//! decoration: a trace is calm teal at low load and warms through amber to coral as
-//! load rises, the same scale for every metric.
+//! Three open rows on one acrylic plate. Each row is a quiet label, a large light
+//! numeral, and a live trace of its recent history. Color is information: a trace is
+//! calm (the Windows accent) at low load and warms through amber to coral as load
+//! rises, the same scale for every metric. Dark and light glass follow the Windows
+//! app theme.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+use crate::platform::system_theme::{Rgb, SystemTheme, is_warm_hue};
 
 pub const WIDGET_WIDTH: f32 = 300.0;
 pub const PAD_X: f32 = 16.0;
 pub const WINDOW_CORNER_RADIUS: f32 = 8.0;
 
-/// Slim top strip holding the status dot and the expand chevron.
-pub const HEADER_HEIGHT: f32 = 20.0;
+/// Space above the first row.
+pub const TOP_PAD: f32 = 14.0;
 /// One metric row in compact view: label, numeral, meta line and trace.
 pub const ROW_HEIGHT: f32 = 50.0;
 /// Extra height per row in expanded view, for the details line.
 pub const ROW_DETAIL_HEIGHT: f32 = 18.0;
 pub const ROW_GAP: f32 = 8.0;
-pub const BOTTOM_PAD: f32 = 10.0;
+/// Space below the last row; the expand handle appears here on hover.
+pub const BOTTOM_PAD: f32 = 16.0;
 /// Height of a row's trace band, at the bottom of the row.
 pub const TRACE_HEIGHT: f32 = 16.0;
+/// Depth of the light sheen at the top of the plate.
+pub const SHEEN_DEPTH: f32 = 64.0;
 
-pub const COMPACT_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
+pub const COMPACT_HEIGHT: f32 = TOP_PAD + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP + BOTTOM_PAD;
 pub const EXPANDED_HEIGHT: f32 = COMPACT_HEIGHT + 3.0 * ROW_DETAIL_HEIGHT;
 
-pub const TOGGLE_RECT_RIGHT_INSET: f32 = 8.0;
-pub const TOGGLE_WIDTH: f32 = 24.0;
-pub const TOGGLE_HEIGHT: f32 = 18.0;
-pub const TOGGLE_TOP: f32 = 2.0;
+pub const TOGGLE_WIDTH: f32 = 30.0;
+pub const TOGGLE_HEIGHT: f32 = 14.0;
 
 /// Body text: labels, meta and details.
 pub const FONT_TEXT: &str = "Segoe UI Variable Text";
@@ -46,54 +50,118 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-pub struct Palette;
-
-impl Palette {
-    /// Smoke tint over Windows 11 Acrylic; denser fallback when transparency is off.
-    pub const PLATE_ACRYLIC: D2D1_COLOR_F = rgba(12, 14, 18, 0.62);
-    pub const PLATE_FALLBACK: D2D1_COLOR_F = rgba(16, 18, 23, 0.94);
-    pub const OUTER_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
-    pub const HOVER_PILL: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
-
-    /// Numerals: the brightest thing on the plate.
-    pub const INK: D2D1_COLOR_F = rgba(241, 243, 245, 0.96);
+/// Every color the widget draws with, for one theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeColors {
+    /// Tint over Windows Acrylic; denser fallback when transparency is off.
+    pub plate_acrylic: D2D1_COLOR_F,
+    pub plate_fallback: D2D1_COLOR_F,
+    /// Light catching the top of the plate, fading out by `SHEEN_DEPTH`.
+    pub sheen_top: D2D1_COLOR_F,
+    /// Outer edge, brighter at the top where light hits the glass.
+    pub edge_top: D2D1_COLOR_F,
+    pub edge_bottom: D2D1_COLOR_F,
+    /// Faint line just inside the edge, for the thickness of the glass.
+    pub inner_edge: D2D1_COLOR_F,
+    pub hover_pill: D2D1_COLOR_F,
+    /// Numerals: the strongest thing on the plate.
+    pub ink: D2D1_COLOR_F,
     /// Row labels.
-    pub const MIST: D2D1_COLOR_F = rgba(163, 172, 184, 0.92);
-    /// Meta and details lines, missing values.
-    pub const FAINT: D2D1_COLOR_F = rgba(112, 121, 134, 0.90);
+    pub mist: D2D1_COLOR_F,
+    /// Meta and details lines, missing values, the expand handle.
+    pub faint: D2D1_COLOR_F,
     /// Floor line under each trace, so an idle trace still has a ground.
-    pub const BASELINE: D2D1_COLOR_F = rgba(255, 255, 255, 0.07);
-    /// Top of the area under a trace; fades to clear at the baseline.
-    pub const TRACE_FILL_TOP: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-
-    /// Load scale, shared by every metric.
-    pub const CALM: D2D1_COLOR_F = rgba(124, 207, 196, 1.0);
-    pub const WARM: D2D1_COLOR_F = rgba(240, 193, 119, 1.0);
-    pub const HOT: D2D1_COLOR_F = rgba(240, 138, 126, 1.0);
+    pub baseline: D2D1_COLOR_F,
+    /// Top of the area under a trace; fades to clear at the floor.
+    pub trace_fill_top: D2D1_COLOR_F,
+    /// Load scale.
+    pub calm: D2D1_COLOR_F,
+    pub warm: D2D1_COLOR_F,
+    pub hot: D2D1_COLOR_F,
 }
 
-/// Load (0-100 %) to trace color: calm up to 55 %, warming to amber by 78 %, coral by
-/// 95 %. Continuous, so an animated value never snaps between colors.
-pub fn load_color(pct: f32) -> D2D1_COLOR_F {
-    const STOPS: [(f32, D2D1_COLOR_F); 4] = [
-        (0.0, Palette::CALM),
-        (55.0, Palette::CALM),
-        (78.0, Palette::WARM),
-        (95.0, Palette::HOT),
-    ];
-    let pct = if pct.is_finite() {
-        pct.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    for pair in STOPS.windows(2) {
-        let ((p0, c0), (p1, c1)) = (pair[0], pair[1]);
-        if pct <= p1 {
-            let t = ((pct - p0) / (p1 - p0)).clamp(0.0, 1.0);
-            return lerp_color(c0, c1, t);
+/// Teal used for "calm" when the accent is unavailable or itself warm.
+const DARK_CALM: D2D1_COLOR_F = rgba(124, 207, 196, 1.0);
+const LIGHT_CALM: D2D1_COLOR_F = rgba(14, 128, 116, 1.0);
+
+impl ThemeColors {
+    /// Colors for the current Windows theme and accent.
+    pub fn for_system(system: SystemTheme) -> Self {
+        let accent = system.accent.filter(|c| !is_warm_hue(*c)).map(rgb_color);
+        if system.light {
+            Self::light(accent)
+        } else {
+            Self::dark(accent)
         }
     }
-    Palette::HOT
+
+    pub fn dark(calm: Option<D2D1_COLOR_F>) -> Self {
+        Self {
+            plate_acrylic: rgba(12, 14, 18, 0.62),
+            plate_fallback: rgba(16, 18, 23, 0.94),
+            sheen_top: rgba(255, 255, 255, 0.06),
+            edge_top: rgba(255, 255, 255, 0.20),
+            edge_bottom: rgba(255, 255, 255, 0.06),
+            inner_edge: rgba(255, 255, 255, 0.035),
+            hover_pill: rgba(255, 255, 255, 0.08),
+            ink: rgba(241, 243, 245, 0.96),
+            mist: rgba(163, 172, 184, 0.92),
+            faint: rgba(112, 121, 134, 0.90),
+            baseline: rgba(255, 255, 255, 0.07),
+            trace_fill_top: rgba(255, 255, 255, 0.10),
+            calm: calm.unwrap_or(DARK_CALM),
+            warm: rgba(240, 193, 119, 1.0),
+            hot: rgba(240, 138, 126, 1.0),
+        }
+    }
+
+    pub fn light(calm: Option<D2D1_COLOR_F>) -> Self {
+        Self {
+            plate_acrylic: rgba(246, 247, 249, 0.66),
+            plate_fallback: rgba(243, 244, 246, 0.96),
+            sheen_top: rgba(255, 255, 255, 0.45),
+            edge_top: rgba(255, 255, 255, 0.85),
+            edge_bottom: rgba(0, 0, 0, 0.10),
+            inner_edge: rgba(255, 255, 255, 0.40),
+            hover_pill: rgba(0, 0, 0, 0.06),
+            ink: rgba(24, 28, 33, 0.95),
+            mist: rgba(74, 84, 96, 0.95),
+            faint: rgba(104, 113, 125, 0.95),
+            baseline: rgba(0, 0, 0, 0.09),
+            trace_fill_top: rgba(0, 0, 0, 0.06),
+            calm: calm.unwrap_or(LIGHT_CALM),
+            warm: rgba(196, 128, 22, 1.0),
+            hot: rgba(205, 78, 64, 1.0),
+        }
+    }
+
+    /// Load (0-100 %) to trace color: calm up to 55 %, warming to amber by 78 %, coral
+    /// by 95 %. Continuous, so an animated value never snaps between colors.
+    pub fn load_color(&self, pct: f32) -> D2D1_COLOR_F {
+        let stops = [
+            (0.0, self.calm),
+            (55.0, self.calm),
+            (78.0, self.warm),
+            (95.0, self.hot),
+        ];
+        let pct = if pct.is_finite() {
+            pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        for pair in stops.windows(2) {
+            let ((p0, c0), (p1, c1)) = (pair[0], pair[1]);
+            if pct <= p1 {
+                let t = ((pct - p0) / (p1 - p0)).clamp(0.0, 1.0);
+                return lerp_color(c0, c1, t);
+            }
+        }
+        self.hot
+    }
+}
+
+fn rgb_color(c: Rgb) -> D2D1_COLOR_F {
+    rgba(c.0, c.1, c.2, 1.0)
 }
 
 fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
@@ -119,13 +187,15 @@ impl RectF {
     }
 }
 
-pub fn toggle_button_rect() -> RectF {
-    let right = WIDGET_WIDTH - TOGGLE_RECT_RIGHT_INSET;
+/// Expand handle: centered in the bottom padding of a widget `height` DIPs tall.
+pub fn toggle_button_rect(height: f32) -> RectF {
+    let left = (WIDGET_WIDTH - TOGGLE_WIDTH) * 0.5;
+    let top = height - BOTTOM_PAD + (BOTTOM_PAD - TOGGLE_HEIGHT) * 0.5;
     RectF {
-        left: right - TOGGLE_WIDTH,
-        top: TOGGLE_TOP,
-        right,
-        bottom: TOGGLE_TOP + TOGGLE_HEIGHT,
+        left,
+        top,
+        right: left + TOGGLE_WIDTH,
+        bottom: top + TOGGLE_HEIGHT,
     }
 }
 
@@ -139,28 +209,62 @@ mod tests {
 
     #[test]
     fn load_color_follows_calm_warm_hot_scale() {
-        assert!(same(load_color(0.0), Palette::CALM));
-        assert!(same(load_color(40.0), Palette::CALM));
-        assert!(same(load_color(78.0), Palette::WARM));
-        assert!(same(load_color(95.0), Palette::HOT));
-        assert!(same(load_color(100.0), Palette::HOT));
-        assert!(same(load_color(f32::NAN), Palette::CALM));
+        let c = ThemeColors::dark(None);
+        assert!(same(c.load_color(0.0), c.calm));
+        assert!(same(c.load_color(40.0), c.calm));
+        assert!(same(c.load_color(78.0), c.warm));
+        assert!(same(c.load_color(95.0), c.hot));
+        assert!(same(c.load_color(100.0), c.hot));
+        assert!(same(c.load_color(f32::NAN), c.calm));
     }
 
     #[test]
     fn load_color_is_continuous() {
-        let mut prev = load_color(0.0);
-        for i in 1..=1000 {
-            let c = load_color(i as f32 / 10.0);
-            let jump = (c.r - prev.r).abs() + (c.g - prev.g).abs() + (c.b - prev.b).abs();
-            assert!(jump < 0.02, "color jumps at {}%", i as f32 / 10.0);
-            prev = c;
+        for colors in [ThemeColors::dark(None), ThemeColors::light(None)] {
+            let mut prev = colors.load_color(0.0);
+            for i in 1..=1000 {
+                let c = colors.load_color(i as f32 / 10.0);
+                let jump = (c.r - prev.r).abs() + (c.g - prev.g).abs() + (c.b - prev.b).abs();
+                assert!(jump < 0.02, "color jumps at {}%", i as f32 / 10.0);
+                prev = c;
+            }
         }
     }
 
     #[test]
-    fn heights_fit_rows() {
+    fn accent_becomes_calm_unless_it_is_warm() {
+        let blue = SystemTheme {
+            light: false,
+            accent: Some(Rgb(0x4C, 0xC2, 0xFF)),
+        };
+        assert!(same(
+            ThemeColors::for_system(blue).calm,
+            rgba(0x4C, 0xC2, 0xFF, 1.0)
+        ));
+
+        let orange = SystemTheme {
+            light: false,
+            accent: Some(Rgb(0xF7, 0x63, 0x0C)),
+        };
+        assert!(same(ThemeColors::for_system(orange).calm, DARK_CALM));
+    }
+
+    #[test]
+    fn light_mode_uses_dark_ink() {
+        let light = ThemeColors::for_system(SystemTheme {
+            light: true,
+            accent: None,
+        });
+        assert!(light.ink.r < 0.2, "dark text on light glass");
+        assert!(same(light.calm, LIGHT_CALM));
+    }
+
+    #[test]
+    fn heights_fit_rows_and_handle_sits_in_bottom_pad() {
         assert_eq!(COMPACT_HEIGHT, 196.0);
         assert_eq!(EXPANDED_HEIGHT, 250.0);
+        let r = toggle_button_rect(COMPACT_HEIGHT);
+        assert!(r.top >= COMPACT_HEIGHT - BOTTOM_PAD && r.bottom <= COMPACT_HEIGHT);
+        assert!(((r.left + r.right) * 0.5 - WIDGET_WIDTH * 0.5).abs() < 0.01);
     }
 }

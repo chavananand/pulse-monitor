@@ -2,5 +2,6 @@
 
 pub mod acrylic;
 pub mod autostart;
+pub mod system_theme;
 pub mod tray;
 pub mod window;

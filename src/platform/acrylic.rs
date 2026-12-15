@@ -12,9 +12,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::core::w;
 
-/// Applies native Windows 11 rounded corners, dark mode, and Acrylic backdrop when supported.
+/// Applies native Windows 11 rounded corners, light or dark mode, and Acrylic backdrop when
+/// supported. `dark` picks the dark acrylic material (matching the Windows app theme).
 /// Returns `true` if system Acrylic is active, or `false` to use the opaque-tinted glass fallback.
-pub fn configure_backdrop(hwnd: HWND) -> bool {
+pub fn configure_backdrop(hwnd: HWND, dark: bool) -> bool {
     unsafe {
         if !DwmIsCompositionEnabled()
             .map(|b| b.as_bool())
@@ -34,7 +35,7 @@ pub fn configure_backdrop(hwnd: HWND) -> bool {
             return false;
         }
 
-        let dark_mode: i32 = 1;
+        let dark_mode: i32 = dark.into();
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,

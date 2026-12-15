@@ -68,6 +68,8 @@ pub struct UiAnimator {
     ram_pct: Tween,
     expand_progress: Tween,
     toggle_hover: Tween,
+    /// Pointer anywhere over the widget: reveals the expand handle.
+    widget_hover: Tween,
 }
 
 impl UiAnimator {
@@ -79,6 +81,7 @@ impl UiAnimator {
             ram_pct: Tween::new(0.0, METRIC_DURATION_MS),
             expand_progress: Tween::new(initial_expand, EXPAND_DURATION_MS),
             toggle_hover: Tween::new(0.0, HOVER_DURATION_MS),
+            widget_hover: Tween::new(0.0, HOVER_DURATION_MS),
         }
     }
 
@@ -101,6 +104,11 @@ impl UiAnimator {
             .set_target(if hovered { 1.0 } else { 0.0 }, now_ms);
     }
 
+    pub fn set_widget_hovered(&mut self, hovered: bool, now_ms: u64) {
+        self.widget_hover
+            .set_target(if hovered { 1.0 } else { 0.0 }, now_ms);
+    }
+
     /// Advances active tweens; returns `true` if another animation frame is needed.
     pub fn advance(&mut self, now_ms: u64) -> bool {
         let mut active = false;
@@ -109,6 +117,7 @@ impl UiAnimator {
         active |= self.ram_pct.advance(now_ms);
         active |= self.expand_progress.advance(now_ms);
         active |= self.toggle_hover.advance(now_ms);
+        active |= self.widget_hover.advance(now_ms);
         active
     }
 
@@ -132,12 +141,17 @@ impl UiAnimator {
         self.toggle_hover.current
     }
 
+    pub fn widget_hover(&self) -> f32 {
+        self.widget_hover.current
+    }
+
     pub fn is_animating(&self) -> bool {
         self.cpu_pct.active
             || self.gpu_pct.active
             || self.ram_pct.active
             || self.expand_progress.active
             || self.toggle_hover.active
+            || self.widget_hover.active
     }
 }
 

@@ -40,8 +40,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTypography,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -58,8 +58,8 @@ use crate::hardware::{CpuMetrics, GpuMetrics, MemoryMetrics};
 use crate::monitoring::{MonitorState, RingHistory, SPARKLINE_CAPACITY};
 use crate::ui::animator::UiAnimator;
 use crate::ui::theme::{
-    self, HEADER_HEIGHT, PAD_X, Palette, ROW_DETAIL_HEIGHT, ROW_GAP, ROW_HEIGHT, TRACE_HEIGHT,
-    WIDGET_WIDTH, WINDOW_CORNER_RADIUS, load_color,
+    self, COMPACT_HEIGHT, PAD_X, ROW_DETAIL_HEIGHT, ROW_GAP, ROW_HEIGHT, SHEEN_DEPTH, TOP_PAD,
+    TRACE_HEIGHT, ThemeColors, WIDGET_WIDTH, WINDOW_CORNER_RADIUS,
 };
 
 /// Headline value shown when its sensor is unavailable. Secondary fields are omitted
@@ -142,7 +142,11 @@ const fn row_slot(row: usize, field: usize) -> usize {
 struct Brushes {
     plate_acrylic: ID2D1SolidColorBrush,
     plate_fallback: ID2D1SolidColorBrush,
-    outer_border: ID2D1SolidColorBrush,
+    /// Light across the top of the plate, (0,0) to (0, SHEEN_DEPTH).
+    sheen: ID2D1LinearGradientBrush,
+    /// Outer edge, brighter at the top, (0,0) to (0, COMPACT_HEIGHT).
+    edge: ID2D1LinearGradientBrush,
+    inner_edge: ID2D1SolidColorBrush,
     hover_pill: ID2D1SolidColorBrush,
     ink: ID2D1SolidColorBrush,
     mist: ID2D1SolidColorBrush,
@@ -237,6 +241,7 @@ pub struct D2DRenderer {
     opacity_effect: IDCompositionEffectGroup,
     last_opacity: f32,
     round_stroke: ID2D1StrokeStyle,
+    colors: ThemeColors,
     brushes: Brushes,
     styles: TextStyles,
     scratch_str: String,
@@ -249,7 +254,13 @@ pub struct D2DRenderer {
 }
 
 impl D2DRenderer {
-    pub fn new(hwnd: HWND, phys_w: u32, phys_h: u32, dpi: f32) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+        colors: ThemeColors,
+    ) -> Result<Self> {
         unsafe {
             let d3d_device = create_d3d_device()?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
@@ -303,7 +314,7 @@ impl D2DRenderer {
             let round_stroke = ID2D1Factory::CreateStrokeStyle(&d2d_factory, &stroke_props, None)?;
 
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let brushes = create_brushes(&d2d_ctx)?;
+            let brushes = create_brushes(&d2d_ctx, &colors)?;
             let styles = create_text_styles(&dwrite_factory)?;
 
             Ok(Self {
@@ -317,6 +328,7 @@ impl D2DRenderer {
                 opacity_effect,
                 last_opacity: 1.0,
                 round_stroke,
+                colors,
                 brushes,
                 styles,
                 scratch_str: String::with_capacity(64),
@@ -340,6 +352,19 @@ impl D2DRenderer {
             self.dcomp_device.Commit()?;
         }
         self.last_opacity = clamped;
+        Ok(())
+    }
+
+    /// Switches palette (light/dark, accent). Solid brushes are recolored in place;
+    /// the three gradient brushes are rebuilt. Only runs when Windows' theme changes.
+    pub fn set_theme(&mut self, colors: ThemeColors) -> Result<()> {
+        if colors == self.colors {
+            return Ok(());
+        }
+        unsafe {
+            self.brushes = create_brushes(&self.d2d_ctx, &colors)?;
+        }
+        self.colors = colors;
         Ok(())
     }
 
@@ -377,17 +402,23 @@ impl D2DRenderer {
 
             let expand = animator.expand_progress();
             self.draw_plate(acrylic_active, logical_height);
-            self.draw_header(animator.toggle_hover(), expand, state.initialized, paused);
 
             let step = ROW_HEIGHT + ROW_DETAIL_HEIGHT * expand + ROW_GAP;
             let frame = |row: usize| RowFrame {
                 row,
-                y: HEADER_HEIGHT + step * row as f32,
+                y: TOP_PAD + step * row as f32,
                 expand,
             };
             self.draw_cpu_row(state, animator, frame(ROW_CPU))?;
+            self.draw_status_dot(frame(ROW_CPU), state.initialized, paused);
             self.draw_gpu_row(state, animator, frame(ROW_GPU))?;
             self.draw_ram_row(state, animator, frame(ROW_RAM))?;
+            self.draw_expand_handle(
+                logical_height,
+                expand,
+                animator.widget_hover(),
+                animator.toggle_hover(),
+            );
 
             self.d2d_ctx.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -396,66 +427,88 @@ impl D2DRenderer {
         }
     }
 
-    /// Glass plate with a 1 px inner hairline.
+    /// Glass plate: tint, a sheen of light across the top, an edge that is brightest
+    /// where the light hits, and a faint inner line for the thickness of the glass.
     unsafe fn draw_plate(&self, acrylic_active: bool, height: f32) {
+        let rounded = |inset: f32| D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: inset,
+                top: inset,
+                right: WIDGET_WIDTH - inset,
+                bottom: height - inset,
+            },
+            radiusX: WINDOW_CORNER_RADIUS - inset,
+            radiusY: WINDOW_CORNER_RADIUS - inset,
+        };
         unsafe {
-            let plate = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: WIDGET_WIDTH,
-                    bottom: height,
-                },
-                radiusX: WINDOW_CORNER_RADIUS,
-                radiusY: WINDOW_CORNER_RADIUS,
-            };
-            let brush = if acrylic_active {
+            let plate = rounded(0.0);
+            let tint = if acrylic_active {
                 &self.brushes.plate_acrylic
             } else {
                 &self.brushes.plate_fallback
             };
-            self.d2d_ctx.FillRoundedRectangle(&plate, brush);
-
-            let edge = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: WIDGET_WIDTH - 0.5,
-                    bottom: height - 0.5,
-                },
-                radiusX: WINDOW_CORNER_RADIUS - 0.5,
-                radiusY: WINDOW_CORNER_RADIUS - 0.5,
-            };
+            self.d2d_ctx.FillRoundedRectangle(&plate, tint);
             self.d2d_ctx
-                .DrawRoundedRectangle(&edge, &self.brushes.outer_border, 1.0, None);
+                .FillRoundedRectangle(&plate, &self.brushes.sheen);
+            self.d2d_ctx
+                .DrawRoundedRectangle(&rounded(0.5), &self.brushes.edge, 1.0, None);
+            self.d2d_ctx
+                .DrawRoundedRectangle(&rounded(1.5), &self.brushes.inner_edge, 1.0, None);
         }
     }
 
-    /// Status dot (calm when live, warm when paused, faint while the first sample is
-    /// pending) and the expand chevron. No wordmark: the plate speaks for itself.
-    unsafe fn draw_header(&self, toggle_hover: f32, expand: f32, initialized: bool, paused: bool) {
+    /// Status dot just after the "CPU" label: calm when live, warm when paused, faint
+    /// while the first sample is pending.
+    unsafe fn draw_status_dot(&self, cpu_row: RowFrame, initialized: bool, paused: bool) {
+        let Some(label) = self.text_cache[row_slot(cpu_row.row, FIELD_LABEL)]
+            .layout
+            .as_ref()
+        else {
+            return;
+        };
         unsafe {
-            let dot_color = if paused {
-                Palette::WARM
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if label.GetMetrics(&mut metrics).is_err() {
+                return;
+            }
+            let color = if paused {
+                self.colors.warm
             } else if initialized {
-                Palette::CALM
+                self.colors.calm
             } else {
-                Palette::FAINT
+                self.colors.faint
             };
-            self.brushes.accent.SetColor(&dot_color);
+            self.brushes.accent.SetColor(&color);
             let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                 point: Vector2 {
-                    x: PAD_X + 2.5,
-                    y: HEADER_HEIGHT * 0.5 + 1.0,
+                    x: PAD_X + metrics.left + metrics.width + 7.0,
+                    y: cpu_row.y + metrics.height * 0.5 + 0.5,
                 },
                 radiusX: 2.5,
                 radiusY: 2.5,
             };
             self.d2d_ctx.FillEllipse(&dot, &self.brushes.accent);
+        }
+    }
 
-            let tr = theme::toggle_button_rect();
+    /// Expand handle, centered in the bottom padding: a chevron that appears only while
+    /// the pointer is over the widget, with a pill when the handle itself is hovered.
+    unsafe fn draw_expand_handle(
+        &self,
+        height: f32,
+        expand: f32,
+        widget_hover: f32,
+        toggle_hover: f32,
+    ) {
+        if widget_hover <= 0.01 {
+            return;
+        }
+        let tr = theme::toggle_button_rect(height);
+        unsafe {
             if toggle_hover > 0.01 {
-                self.brushes.hover_pill.SetOpacity(toggle_hover);
+                self.brushes
+                    .hover_pill
+                    .SetOpacity(toggle_hover * widget_hover);
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: tr.left,
@@ -463,23 +516,25 @@ impl D2DRenderer {
                         right: tr.right,
                         bottom: tr.bottom,
                     },
-                    radiusX: 5.0,
-                    radiusY: 5.0,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
                 };
                 self.d2d_ctx
                     .FillRoundedRectangle(&pill, &self.brushes.hover_pill);
             }
 
             // Chevron flips smoothly from down (compact) to up (expanded).
+            let mut color = if toggle_hover > 0.5 {
+                self.colors.ink
+            } else {
+                self.colors.faint
+            };
+            color.a *= widget_hover;
+            self.brushes.scratch.SetColor(&color);
             let cx = (tr.left + tr.right) * 0.5;
             let cy = (tr.top + tr.bottom) * 0.5;
             let dy = 2.0 * (1.0 - 2.0 * expand);
-            let dx = 3.6;
-            let brush = if toggle_hover > 0.5 {
-                &self.brushes.ink
-            } else {
-                &self.brushes.faint
-            };
+            let dx = 4.0;
             let left = Vector2 {
                 x: cx - dx,
                 y: cy - dy * 0.5,
@@ -493,9 +548,9 @@ impl D2DRenderer {
                 y: cy - dy * 0.5,
             };
             self.d2d_ctx
-                .DrawLine(left, mid, brush, 1.3, &self.round_stroke);
+                .DrawLine(left, mid, &self.brushes.scratch, 1.3, &self.round_stroke);
             self.d2d_ctx
-                .DrawLine(mid, right, brush, 1.3, &self.round_stroke);
+                .DrawLine(mid, right, &self.brushes.scratch, 1.3, &self.round_stroke);
         }
     }
 
@@ -655,7 +710,7 @@ impl D2DRenderer {
     unsafe fn draw_scratch_detail(&mut self, frame: RowFrame, field: usize) -> Result<()> {
         let w = RowFrame::width();
         let y = frame.y + ROW_HEIGHT + 1.0;
-        let mut color = Palette::FAINT;
+        let mut color = self.colors.faint;
         color.a *= frame.detail_alpha();
         unsafe {
             self.brushes.scratch.SetColor(&color);
@@ -738,7 +793,7 @@ impl D2DRenderer {
                 return Ok(());
             };
 
-            let mut stroke = load_color(pct.unwrap_or(0.0));
+            let mut stroke = self.colors.load_color(pct.unwrap_or(0.0));
             stroke.a = 0.92;
             self.brushes.accent.SetColor(&stroke);
 
@@ -910,14 +965,15 @@ unsafe fn build_trace_geometry(
     }
 }
 
-/// Neutral area fill under every trace: soft white at the top fading to clear at the
-/// floor, in local space (0,0)-(0,TRACE_HEIGHT). Built once; the trace's stroke carries
-/// the load color.
-unsafe fn create_trace_fill(ctx: &ID2D1DeviceContext) -> Result<ID2D1LinearGradientBrush> {
+/// Vertical two-stop gradient from `top` at y = 0 to `bottom` at y = `depth`, clamped
+/// beyond. Built once per theme.
+unsafe fn create_vertical_gradient(
+    ctx: &ID2D1DeviceContext,
+    top: D2D1_COLOR_F,
+    bottom: D2D1_COLOR_F,
+    depth: f32,
+) -> Result<ID2D1LinearGradientBrush> {
     unsafe {
-        let top = Palette::TRACE_FILL_TOP;
-        let mut bottom = top;
-        bottom.a = 0.0;
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
@@ -936,13 +992,15 @@ unsafe fn create_trace_fill(ctx: &ID2D1DeviceContext) -> Result<ID2D1LinearGradi
         )?;
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: Vector2 { x: 0.0, y: 0.0 },
-            endPoint: Vector2 {
-                x: 0.0,
-                y: TRACE_HEIGHT,
-            },
+            endPoint: Vector2 { x: 0.0, y: depth },
         };
         ctx.CreateLinearGradientBrush(&props, None, &stop_coll)
     }
+}
+
+/// `color` with alpha 0, for gradients that fade out.
+fn clear(color: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a: 0.0, ..color }
 }
 
 impl Drop for D2DRenderer {
@@ -1020,20 +1078,28 @@ unsafe fn bind_backbuffer(
     }
 }
 
-unsafe fn create_brushes(ctx: &ID2D1DeviceContext) -> Result<Brushes> {
+unsafe fn create_brushes(ctx: &ID2D1DeviceContext, c: &ThemeColors) -> Result<Brushes> {
     unsafe {
+        let solid = |color: &D2D1_COLOR_F| ctx.CreateSolidColorBrush(color, None);
         Ok(Brushes {
-            plate_acrylic: ctx.CreateSolidColorBrush(&Palette::PLATE_ACRYLIC, None)?,
-            plate_fallback: ctx.CreateSolidColorBrush(&Palette::PLATE_FALLBACK, None)?,
-            outer_border: ctx.CreateSolidColorBrush(&Palette::OUTER_BORDER, None)?,
-            hover_pill: ctx.CreateSolidColorBrush(&Palette::HOVER_PILL, None)?,
-            ink: ctx.CreateSolidColorBrush(&Palette::INK, None)?,
-            mist: ctx.CreateSolidColorBrush(&Palette::MIST, None)?,
-            faint: ctx.CreateSolidColorBrush(&Palette::FAINT, None)?,
-            baseline: ctx.CreateSolidColorBrush(&Palette::BASELINE, None)?,
-            accent: ctx.CreateSolidColorBrush(&Palette::CALM, None)?,
-            scratch: ctx.CreateSolidColorBrush(&Palette::FAINT, None)?,
-            trace_fill: create_trace_fill(ctx)?,
+            plate_acrylic: solid(&c.plate_acrylic)?,
+            plate_fallback: solid(&c.plate_fallback)?,
+            sheen: create_vertical_gradient(ctx, c.sheen_top, clear(c.sheen_top), SHEEN_DEPTH)?,
+            edge: create_vertical_gradient(ctx, c.edge_top, c.edge_bottom, COMPACT_HEIGHT)?,
+            inner_edge: solid(&c.inner_edge)?,
+            hover_pill: solid(&c.hover_pill)?,
+            ink: solid(&c.ink)?,
+            mist: solid(&c.mist)?,
+            faint: solid(&c.faint)?,
+            baseline: solid(&c.baseline)?,
+            accent: solid(&c.calm)?,
+            scratch: solid(&c.faint)?,
+            trace_fill: create_vertical_gradient(
+                ctx,
+                c.trace_fill_top,
+                clear(c.trace_fill_top),
+                TRACE_HEIGHT,
+            )?,
         })
     }
 }
@@ -1151,15 +1217,16 @@ mod tests {
             )
             .expect("test window");
 
-            let first = D2DRenderer::new(hwnd, 64, 64, 96.0).expect("first renderer");
+            let first = D2DRenderer::new(hwnd, 64, 64, 96.0, ThemeColors::dark(None))
+                .expect("first renderer");
             assert!(
-                D2DRenderer::new(hwnd, 64, 64, 96.0).is_err(),
+                D2DRenderer::new(hwnd, 64, 64, 96.0, ThemeColors::dark(None)).is_err(),
                 "an HWND must reject a second composition target while the first is alive"
             );
             drop(first);
 
-            let mut second =
-                D2DRenderer::new(hwnd, 64, 64, 96.0).expect("rebuild after drop must succeed");
+            let mut second = D2DRenderer::new(hwnd, 64, 64, 96.0, ThemeColors::dark(None))
+                .expect("rebuild after drop must succeed");
             second
                 .render(
                     &MonitorState::default(),
@@ -1224,7 +1291,8 @@ mod tests {
     fn repeated_frame_creates_no_layouts_or_geometry() {
         unsafe {
             let hwnd = test_window();
-            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
 
@@ -1253,7 +1321,8 @@ mod tests {
     fn expand_animation_reuses_sparkline_geometry() {
         unsafe {
             let hwnd = test_window();
-            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let state = state_with_samples(&[10.0, 20.0, 30.0]);
             let mut anim = UiAnimator::new(false);
             anim.set_snapshot(&state.snapshot, 0);
@@ -1282,7 +1351,8 @@ mod tests {
     fn new_sample_rebuilds_sparklines_but_not_static_labels() {
         unsafe {
             let hwnd = test_window();
-            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let mut state = state_with_samples(&[10.0, 20.0, 30.0]);
             let anim = settled_animator(&state);
             r.render(&state, &anim, false, false, 292.0)
@@ -1359,7 +1429,8 @@ mod tests {
     fn widget_never_draws_na_when_sensors_are_missing() {
         unsafe {
             let hwnd = test_window();
-            let mut r = D2DRenderer::new(hwnd, 304, 292, 96.0).expect("renderer");
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
             let mut state = MonitorState::default();
             state.update(crate::hardware::HardwareSnapshot::default());
             let anim = settled_animator(&state);
@@ -1417,5 +1488,32 @@ mod tests {
             },
         );
         assert!(!out.contains('·'), "{out}");
+    }
+
+    /// Switching theme rebuilds only the brushes: no text layout or trace geometry.
+    #[test]
+    fn theme_switch_keeps_cached_text_and_traces() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let state = state_with_samples(&[10.0, 20.0, 30.0]);
+            let anim = settled_animator(&state);
+            r.render(&state, &anim, true, false, 250.0)
+                .expect("dark frame");
+            let before = r.stats;
+
+            r.set_theme(ThemeColors::light(None)).expect("switch theme");
+            r.render(&state, &anim, true, false, 250.0)
+                .expect("light frame");
+            assert_eq!(
+                r.stats, before,
+                "theme switch must not rebuild text or traces"
+            );
+            assert_eq!(r.colors, ThemeColors::light(None));
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

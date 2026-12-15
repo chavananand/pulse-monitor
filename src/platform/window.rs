@@ -37,12 +37,13 @@ use windows::core::{PCWSTR, Result, w};
 use crate::hardware::SystemTelemetrySource;
 use crate::monitoring::poller::TelemetryPoller;
 use crate::monitoring::{MonitorState, TelemetryCache};
+use crate::platform::system_theme::SystemTheme;
 use crate::platform::tray::TrayIcon;
 use crate::platform::{acrylic, autostart};
 use crate::settings::{AppConfig, WindowLayer};
 use crate::ui::animator::UiAnimator;
 use crate::ui::renderer::D2DRenderer;
-use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, WIDGET_WIDTH};
+use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, ThemeColors, WIDGET_WIDTH};
 
 const TIMER_ANIM: usize = 2;
 const TIMER_RECOVER: usize = 3;
@@ -110,6 +111,8 @@ struct WidgetApp {
     hwnd: HWND,
     dpi: f32,
     acrylic_active: bool,
+    /// Palette for the current Windows theme and accent.
+    colors: ThemeColors,
     visible: bool,
     manual_pause: bool,
     config: AppConfig,
@@ -240,7 +243,7 @@ impl WidgetApp {
         // The old renderer must release its composition target before a new one can bind.
         self.renderer = None;
         let (phys_w, phys_h) = self.current_phys_size();
-        match D2DRenderer::new(self.hwnd, phys_w, phys_h, self.dpi) {
+        match D2DRenderer::new(self.hwnd, phys_w, phys_h, self.dpi, self.colors) {
             Ok(mut renderer) => {
                 let _ = renderer.set_opacity(self.config.opacity);
                 self.renderer = Some(renderer);
@@ -480,8 +483,10 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
         }
         apply_layer(hwnd, config.layer);
 
-        let acrylic_active = acrylic::configure_backdrop(hwnd);
-        let mut renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
+        let system_theme = SystemTheme::read();
+        let colors = ThemeColors::for_system(system_theme);
+        let acrylic_active = acrylic::configure_backdrop(hwnd, !system_theme.light);
+        let mut renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi, colors)?;
         let _ = renderer.set_opacity(config.opacity);
 
         let tray = TrayIcon::new(hwnd, WM_APP_TRAY, "Pulse Monitor");
@@ -499,6 +504,7 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
             hwnd,
             dpi,
             acrylic_active,
+            colors,
             visible: true,
             manual_pause: false,
             config,
@@ -746,7 +752,7 @@ impl WidgetApp {
                     let (x_px, y_px) = lparam_point(lparam);
                     let (x_dip, y_dip) = (self.px_to_dip(x_px), self.px_to_dip(y_px));
 
-                    if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                    if theme::toggle_button_rect(self.logical_height()).contains(x_dip, y_dip) {
                         self.pending_toggle_click = true;
                     } else {
                         self.pending_toggle_click = false;
@@ -788,10 +794,11 @@ impl WidgetApp {
                     }
 
                     let (x_px, y_px) = lparam_point(lparam);
-                    let hovered = theme::toggle_button_rect()
+                    let hovered = theme::toggle_button_rect(self.logical_height())
                         .contains(self.px_to_dip(x_px), self.px_to_dip(y_px));
                     let now = self.now_ms();
                     self.animator.set_toggle_hovered(hovered, now);
+                    self.animator.set_widget_hovered(true, now);
                     if self.animator.is_animating() {
                         self.ensure_anim_timer();
                     }
@@ -802,6 +809,7 @@ impl WidgetApp {
                     self.tracking_mouse_leave = false;
                     let now = self.now_ms();
                     self.animator.set_toggle_hovered(false, now);
+                    self.animator.set_widget_hovered(false, now);
                     if self.animator.is_animating() {
                         self.ensure_anim_timer();
                     }
@@ -819,7 +827,7 @@ impl WidgetApp {
                     } else if self.pending_toggle_click {
                         self.pending_toggle_click = false;
                         let _ = ReleaseCapture();
-                        if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                        if theme::toggle_button_rect(self.logical_height()).contains(x_dip, y_dip) {
                             self.toggle_expanded();
                         }
                     }
@@ -848,7 +856,14 @@ impl WidgetApp {
                 }
 
                 WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
-                    self.acrylic_active = acrylic::configure_backdrop(self.hwnd);
+                    // Light/dark mode and accent changes arrive here: follow them live.
+                    let system_theme = SystemTheme::read();
+                    self.colors = ThemeColors::for_system(system_theme);
+                    self.acrylic_active =
+                        acrylic::configure_backdrop(self.hwnd, !system_theme.light);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        let _ = renderer.set_theme(self.colors);
+                    }
                     self.render();
                     Reply::Handled(LRESULT(0))
                 }
