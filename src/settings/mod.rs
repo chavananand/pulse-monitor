@@ -9,10 +9,38 @@ pub const MAX_POLL_INTERVAL_MS: u64 = 10_000;
 pub const MIN_OPACITY: f32 = 0.45;
 pub const MAX_OPACITY: f32 = 1.0;
 
+/// Where the widget sits in the window stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowLayer {
+    /// Pinned to the desktop: just above the wallpaper, below every window, and still
+    /// visible on Show Desktop (Win+D).
+    #[default]
+    Desktop,
+    /// Floating overlay above all normal windows.
+    OnTop,
+}
+
+impl WindowLayer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WindowLayer::Desktop => "desktop",
+            WindowLayer::OnTop => "on_top",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().trim_matches('"') {
+            "desktop" => Some(WindowLayer::Desktop),
+            "on_top" => Some(WindowLayer::OnTop),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub poll_interval_ms: u64,
-    pub always_on_top: bool,
+    pub layer: WindowLayer,
     pub compact_view: bool,
     pub opacity: f32,
     pub click_through: bool,
@@ -25,7 +53,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             poll_interval_ms: 1500,
-            always_on_top: true,
+            layer: WindowLayer::Desktop,
             compact_view: true,
             opacity: 0.92,
             click_through: false,
@@ -88,7 +116,7 @@ impl AppConfig {
         let mut out = String::with_capacity(256);
         out.push_str("# Pulse Monitor configuration\n");
         let _ = writeln!(out, "poll_interval_ms = {}", cfg.poll_interval_ms);
-        let _ = writeln!(out, "always_on_top = {}", cfg.always_on_top);
+        let _ = writeln!(out, "layer = \"{}\"", cfg.layer.as_str());
         let _ = writeln!(out, "compact_view = {}", cfg.compact_view);
         let _ = writeln!(out, "opacity = {:.2}", cfg.opacity);
         let _ = writeln!(out, "click_through = {}", cfg.click_through);
@@ -118,11 +146,13 @@ impl AppConfig {
                         cfg.poll_interval_ms = v;
                     }
                 }
-                "always_on_top" => {
-                    if let Ok(v) = val.parse::<bool>() {
-                        cfg.always_on_top = v;
+                "layer" => {
+                    if let Some(v) = WindowLayer::parse(val) {
+                        cfg.layer = v;
                     }
                 }
+                // Legacy `always_on_top` (before desktop mode) is ignored on purpose:
+                // configs written by older builds move to the new desktop default.
                 "compact_view" => {
                     if let Ok(v) = val.parse::<bool>() {
                         cfg.compact_view = v;
@@ -178,7 +208,7 @@ mod tests {
     fn toml_round_trip_preserves_all_fields() {
         let original = AppConfig {
             poll_interval_ms: 2000,
-            always_on_top: false,
+            layer: WindowLayer::OnTop,
             compact_view: false,
             opacity: 0.75,
             click_through: true,
@@ -197,13 +227,13 @@ mod tests {
             # User edited file
             poll_interval_ms = 50
             opacity = 9.5
-            always_on_top = not_a_bool
+            layer = sideways
             unknown_key = 42
         "#;
         let parsed = AppConfig::from_toml_str(raw);
         assert_eq!(parsed.poll_interval_ms, MIN_POLL_INTERVAL_MS);
         assert_eq!(parsed.opacity, MAX_OPACITY);
-        assert!(parsed.always_on_top);
+        assert_eq!(parsed.layer, WindowLayer::Desktop);
         assert_eq!(parsed.window_x, None);
     }
 
@@ -215,7 +245,7 @@ mod tests {
 
         let cfg = AppConfig {
             poll_interval_ms: 1000,
-            always_on_top: false,
+            layer: WindowLayer::OnTop,
             compact_view: true,
             opacity: 0.80,
             click_through: false,
@@ -228,5 +258,28 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_layer_is_the_default() {
+        assert_eq!(AppConfig::default().layer, WindowLayer::Desktop);
+    }
+
+    #[test]
+    fn legacy_always_on_top_config_moves_to_desktop_default() {
+        let parsed = AppConfig::from_toml_str("always_on_top = true\ncompact_view = false\n");
+        assert_eq!(parsed.layer, WindowLayer::Desktop);
+        assert!(!parsed.compact_view, "other keys still load");
+    }
+
+    #[test]
+    fn layer_round_trips_as_quoted_string() {
+        let cfg = AppConfig {
+            layer: WindowLayer::OnTop,
+            ..AppConfig::default()
+        };
+        let encoded = cfg.to_toml_string();
+        assert!(encoded.contains("layer = \"on_top\""), "{encoded}");
+        assert_eq!(AppConfig::from_toml_str(&encoded).layer, WindowLayer::OnTop);
     }
 }

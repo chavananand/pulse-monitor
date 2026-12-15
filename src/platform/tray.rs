@@ -1,4 +1,5 @@
-//! Native Win32 system tray icon (`Shell_NotifyIconW`) with programmatic vector-rasterized icon.
+//! Native Win32 system tray icon (`Shell_NotifyIconW`) with an anti-aliased icon
+//! rendered at the taskbar's DPI.
 
 use std::mem::size_of;
 
@@ -7,11 +8,14 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, SM_CXSMICON,
+};
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -88,15 +92,63 @@ impl Drop for TrayIcon {
     }
 }
 
-/// Renders a crisp 16x16 dark rounded badge with a mint pulse center dot as an ARGB `HICON`.
+/// Tray icon size for the taskbar's DPI (16 px at 100%, 20 px at 125%, 24 px at 150%).
+fn tray_icon_size() -> i32 {
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64)
+}
+
+/// Straight-alpha ARGB pixels (row-major, top-down) for the tray badge: a dark slate
+/// disc with a subtle rim and a mint "live" dot, anti-aliased at any size.
+fn render_badge(size: i32) -> Vec<u32> {
+    // Layers from back to front: (radius as a fraction of size, ARGB color).
+    const LAYERS: [(f32, u32); 3] = [
+        (0.45, 0xB8_5A_62_75),   // rim (#5A6275)
+        (0.3875, 0xEE_14_16_1D), // dark glass badge (#14161D)
+        (0.194, 0xFF_34_D3_99),  // mint live dot (#34D399)
+    ];
+    let s = size as f32;
+    let center = (s - 1.0) / 2.0;
+    let mut pixels = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let dist = ((x as f32 - center).powi(2) + (y as f32 - center).powi(2)).sqrt();
+            // Composite in premultiplied space, then convert back to straight alpha.
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (radius_frac, argb) in LAYERS {
+                // Pixel coverage of the disc edge: 1 inside, 0 outside, linear across 1 px.
+                let coverage = (radius_frac * s - dist + 0.5).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let src_a = ((argb >> 24) & 0xFF) as f32 / 255.0 * coverage;
+                let channel = |shift: u32| ((argb >> shift) & 0xFF) as f32 / 255.0;
+                r = channel(16) * src_a + r * (1.0 - src_a);
+                g = channel(8) * src_a + g * (1.0 - src_a);
+                b = channel(0) * src_a + b * (1.0 - src_a);
+                a = src_a + a * (1.0 - src_a);
+            }
+            let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let pixel = if a > 0.0 {
+                (to_byte(a) << 24) | (to_byte(r / a) << 16) | (to_byte(g / a) << 8) | to_byte(b / a)
+            } else {
+                0
+            };
+            pixels.push(pixel);
+        }
+    }
+    pixels
+}
+
+/// Builds the tray `HICON` at the taskbar's DPI.
 fn create_pulse_tray_icon() -> Option<HICON> {
-    const SIZE: i32 = 16;
+    let size = tray_icon_size();
+    let badge = render_badge(size);
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE, // top-down
+                biWidth: size,
+                biHeight: -size, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -115,31 +167,12 @@ fn create_pulse_tray_icon() -> Option<HICON> {
             let _ = DeleteObject(hbm_color.into());
             return None;
         }
+        core::slice::from_raw_parts_mut(bits.cast::<u32>(), badge.len()).copy_from_slice(&badge);
 
-        let pixels = core::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize);
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let dx = x as f32 - 7.5;
-                let dy = y as f32 - 7.5;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let color = if dist <= 3.1 {
-                    // Soft mint core (#34D399)
-                    0xFF_34_D3_99
-                } else if dist <= 6.2 {
-                    // Dark slate glass badge (#14161D)
-                    0xEE_14_16_1D
-                } else if dist <= 7.2 {
-                    // Subtle rim (#5A6275)
-                    0xB8_5A_62_75
-                } else {
-                    0x00_00_00_00
-                };
-                pixels[(y * SIZE + x) as usize] = color;
-            }
-        }
-
-        let mask_bytes = [0u8; (SIZE * SIZE / 8) as usize];
-        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast()));
+        // 1-bpp AND mask, rows padded to 16 bits. All zero: the color alpha decides.
+        let mask_row_bytes = ((size + 15) / 16 * 2) as usize;
+        let mask_bytes = vec![0u8; mask_row_bytes * size as usize];
+        let hbm_mask = CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr().cast()));
 
         let icon_info = ICONINFO {
             fIcon: true.into(),
@@ -155,5 +188,32 @@ fn create_pulse_tray_icon() -> Option<HICON> {
             let _ = DeleteObject(hbm_mask.into());
         }
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha(p: u32) -> u32 {
+        p >> 24
+    }
+
+    #[test]
+    fn badge_has_opaque_mint_center_and_clear_corners() {
+        for size in [16, 20, 24, 32] {
+            let px = render_badge(size);
+            assert_eq!(px.len(), (size * size) as usize);
+            let center = px[((size / 2) * size + size / 2) as usize];
+            assert_eq!(center, 0xFF_34_D3_99, "size {size}: center is the mint dot");
+            assert_eq!(alpha(px[0]), 0, "size {size}: corners are transparent");
+        }
+    }
+
+    #[test]
+    fn badge_edge_is_anti_aliased() {
+        let px = render_badge(20);
+        let partial = px.iter().filter(|&&p| (1..255).contains(&alpha(p))).count();
+        assert!(partial > 8, "expected soft edge pixels, got {partial}");
     }
 }

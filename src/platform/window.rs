@@ -1,6 +1,7 @@
 //! Frameless, focus-free, DPI-aware Windows 11 widget window and message loop.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -19,17 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOWPOS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -38,7 +39,7 @@ use crate::monitoring::poller::TelemetryPoller;
 use crate::monitoring::{MonitorState, TelemetryCache};
 use crate::platform::tray::TrayIcon;
 use crate::platform::{acrylic, autostart};
-use crate::settings::AppConfig;
+use crate::settings::{AppConfig, WindowLayer};
 use crate::ui::animator::UiAnimator;
 use crate::ui::renderer::D2DRenderer;
 use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, WIDGET_WIDTH};
@@ -54,7 +55,6 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const MENU_TOGGLE_VISIBILITY: u32 = 1001;
 const MENU_TOGGLE_VIEW: u32 = 1002;
-const MENU_TOGGLE_TOP: u32 = 1003;
 const MENU_TOGGLE_CLICK_THROUGH: u32 = 1004;
 const MENU_TOGGLE_AUTOSTART: u32 = 1005;
 const MENU_TOGGLE_PAUSE: u32 = 1006;
@@ -70,6 +70,9 @@ const MENU_INTERVAL_1000: u32 = 1201;
 const MENU_INTERVAL_1500: u32 = 1202;
 const MENU_INTERVAL_2000: u32 = 1203;
 
+const MENU_LAYER_DESKTOP: u32 = 1301;
+const MENU_LAYER_ON_TOP: u32 = 1302;
+
 const OPACITY_PRESETS: &[(u32, f32, PCWSTR)] = &[
     (MENU_OPACITY_100, 1.00, w!("100%")),
     (MENU_OPACITY_92, 0.92, w!("92%")),
@@ -83,6 +86,25 @@ const INTERVAL_PRESETS: &[(u32, u64, PCWSTR)] = &[
     (MENU_INTERVAL_1500, 1500, w!("1.5 s")),
     (MENU_INTERVAL_2000, 2000, w!("2.0 s")),
 ];
+
+/// Whether the widget is pinned to the desktop. Read by `wnd_proc` without borrowing
+/// the app, so bottom-of-stack enforcement also applies to re-entrant messages.
+static DESKTOP_LAYER: AtomicBool = AtomicBool::new(false);
+
+/// Set when the user closes the widget. In desktop mode the desktop window owns the
+/// widget, and Windows destroys owned windows with their owner when Explorer
+/// restarts; this flag tells that apart from a real exit.
+static USER_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Why the message loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunExit {
+    /// The user chose Exit.
+    UserExit,
+    /// The window was destroyed by something else, typically an Explorer restart
+    /// taking the desktop window that owns the widget. The caller should start again.
+    ShellRestarted,
+}
 
 struct WidgetApp {
     hwnd: HWND,
@@ -350,9 +372,9 @@ impl WidgetApp {
         self.update_tray_tooltip();
     }
 
-    fn toggle_always_on_top(&mut self) {
-        self.config.always_on_top = !self.config.always_on_top;
-        apply_always_on_top(self.hwnd, self.config.always_on_top);
+    fn set_layer(&mut self, layer: WindowLayer) {
+        self.config.layer = layer;
+        apply_layer(self.hwnd, layer);
         self.persist_config();
     }
 
@@ -388,8 +410,9 @@ impl WidgetApp {
     }
 }
 
-pub fn run(config: AppConfig) -> Result<()> {
+pub fn run(config: AppConfig) -> Result<RunExit> {
     let config = config.sanitized();
+    USER_EXIT.store(false, Ordering::SeqCst);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -418,7 +441,7 @@ pub fn run(config: AppConfig) -> Result<()> {
         let (init_x, init_y) = resolve_initial_position(&config, init_w, init_h, sys_dpi);
 
         let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-        if config.always_on_top {
+        if config.layer == WindowLayer::OnTop {
             ex_style |= WS_EX_TOPMOST;
         }
         if config.click_through {
@@ -445,21 +468,17 @@ pub fn run(config: AppConfig) -> Result<()> {
         let phys_h = (initial_logical_h * dpi / 96.0).round().max(1.0) as u32;
         if phys_w as i32 != init_w || phys_h as i32 != init_h {
             let (nx, ny) = resolve_initial_position(&config, phys_w as i32, phys_h as i32, dpi);
-            let z_order = if config.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
             let _ = SetWindowPos(
                 hwnd,
-                Some(z_order),
+                None,
                 nx,
                 ny,
                 phys_w as i32,
                 phys_h as i32,
-                SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        apply_layer(hwnd, config.layer);
 
         let acrylic_active = acrylic::configure_backdrop(hwnd);
         let mut renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
@@ -524,26 +543,70 @@ pub fn run(config: AppConfig) -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         // Dropping the app stops the poller (joins its thread), removes the tray icon, and releases the renderer.
         drop(app);
-        Ok(())
+        Ok(if USER_EXIT.load(Ordering::SeqCst) {
+            RunExit::UserExit
+        } else {
+            RunExit::ShellRestarted
+        })
     }
 }
 
-fn apply_always_on_top(hwnd: HWND, always_on_top: bool) {
-    let z = if always_on_top {
-        HWND_TOPMOST
-    } else {
-        HWND_NOTOPMOST
-    };
+/// Waits up to `timeout` for Explorer's desktop window to exist again after a restart,
+/// so a re-created widget can be owned by it. Returns whether it appeared.
+pub fn wait_for_shell(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }.is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Places the widget in its window layer.
+///
+/// Desktop: the widget is owned by Explorer's desktop window (`Progman`) and kept at the
+/// bottom of the window stack. Being owned by the desktop is what keeps it visible on
+/// Show Desktop (Win+D), which otherwise hides every unowned window; staying at the
+/// bottom keeps it below all normal windows.
+///
+/// On top: no owner, topmost.
+fn apply_layer(hwnd: HWND, layer: WindowLayer) {
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        match layer {
+            WindowLayer::Desktop => {
+                // Set first: the WM_WINDOWPOSCHANGING handler then pins every z-order change.
+                DESKTOP_LAYER.store(true, Ordering::SeqCst);
+                let owner = FindWindowW(w!("Progman"), PCWSTR::null()).unwrap_or_default();
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+                // HWND_BOTTOM also clears topmost status.
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            WindowLayer::OnTop => {
+                DESKTOP_LAYER.store(false, Ordering::SeqCst);
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 
@@ -642,6 +705,7 @@ impl WidgetApp {
             if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
                 self.tray.add("Pulse Monitor");
                 self.update_tray_tooltip();
+                apply_layer(self.hwnd, self.config.layer);
                 return Reply::Handled(LRESULT(0));
             }
 
@@ -801,13 +865,13 @@ impl WidgetApp {
 /// timer and paint messages to `wnd_proc`, so the app must not be borrowed while
 /// it runs: state is read before and the command applied after, each in a short borrow.
 unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
-    let Ok((visible, expanded, paused, always_on_top, click_through, opacity, interval_ms)) =
+    let Ok((visible, expanded, paused, layer, click_through, opacity, interval_ms)) =
         cell.try_borrow().map(|app| {
             (
                 app.visible,
                 !app.config.compact_view,
                 app.manual_pause,
-                app.config.always_on_top,
+                app.config.layer,
                 app.config.click_through,
                 app.config.opacity,
                 app.config.poll_interval_ms,
@@ -831,6 +895,12 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
             let _ = DestroyMenu(menu);
             return;
         };
+        let Ok(layer_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(interval_menu);
+            let _ = DestroyMenu(opacity_menu);
+            let _ = DestroyMenu(menu);
+            return;
+        };
 
         let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
 
@@ -849,11 +919,18 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
             w!("Expanded View"),
         );
         let _ = AppendMenuW(
-            menu,
-            check(always_on_top),
-            MENU_TOGGLE_TOP as usize,
+            layer_menu,
+            check(layer == WindowLayer::Desktop),
+            MENU_LAYER_DESKTOP as usize,
+            w!("On Desktop"),
+        );
+        let _ = AppendMenuW(
+            layer_menu,
+            check(layer == WindowLayer::OnTop),
+            MENU_LAYER_ON_TOP as usize,
             w!("Always on Top"),
         );
+        let _ = AppendMenuW(menu, MF_POPUP, layer_menu.0 as usize, w!("Placement"));
         let _ = AppendMenuW(
             menu,
             check(click_through),
@@ -911,7 +988,7 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
         );
         // Per Win32 TrackPopupMenu guidance, post WM_NULL so clicking outside dismisses cleanly.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        // DestroyMenu recursively frees submenus (`opacity_menu`, `interval_menu`).
+        // DestroyMenu recursively frees submenus (`layer_menu`, `opacity_menu`, `interval_menu`).
         let _ = DestroyMenu(menu);
         cmd.0 as u32
     };
@@ -930,7 +1007,8 @@ unsafe fn run_context_menu(hwnd: HWND, cell: &RefCell<WidgetApp>) {
     match cmd {
         MENU_TOGGLE_VISIBILITY => app.toggle_visibility(),
         MENU_TOGGLE_VIEW => app.toggle_expanded(),
-        MENU_TOGGLE_TOP => app.toggle_always_on_top(),
+        MENU_LAYER_DESKTOP => app.set_layer(WindowLayer::Desktop),
+        MENU_LAYER_ON_TOP => app.set_layer(WindowLayer::OnTop),
         MENU_TOGGLE_CLICK_THROUGH => app.toggle_click_through(),
         MENU_TOGGLE_AUTOSTART => app.toggle_autostart(),
         MENU_TOGGLE_PAUSE => app.toggle_manual_pause(),
@@ -957,6 +1035,20 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => return LRESULT(1), // HTCLIENT
+            WM_CLOSE => {
+                // Every user exit path (menu, tray) closes through here.
+                USER_EXIT.store(true, Ordering::SeqCst);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_WINDOWPOSCHANGING if DESKTOP_LAYER.load(Ordering::SeqCst) => {
+                // Pinned to the desktop: any z-order change lands at the bottom, so
+                // clicks, drags and other apps can never lift the widget over windows.
+                let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                if !pos.flags.contains(SWP_NOZORDER) {
+                    pos.hwndInsertAfter = HWND_BOTTOM;
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             WM_DESTROY => {
                 // Detach only. `run()` owns the app and drops it after the message loop
                 // exits, so no handler frame up the stack can observe it being freed.

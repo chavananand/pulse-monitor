@@ -15,7 +15,26 @@ pub fn format_run_command(exe_path: &Path) -> String {
     format!("\"{}\"", exe_path.display())
 }
 
+/// Whether a registered startup command launches `exe` (paths compare case-insensitively,
+/// as Windows paths do).
+pub fn command_matches(registered: &str, exe: &Path) -> bool {
+    registered
+        .trim()
+        .eq_ignore_ascii_case(&format_run_command(exe))
+}
+
+/// True only when the startup entry launches this executable. An entry left behind by
+/// another build or an old install location does not count, so the menu shows it as
+/// off and toggling it on re-registers the current exe.
 pub fn is_enabled() -> bool {
+    let (Some(registered), Ok(exe)) = (registered_command(), std::env::current_exe()) else {
+        return false;
+    };
+    command_matches(&registered, &exe)
+}
+
+/// The command stored in the Run key, if any.
+fn registered_command() -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -27,11 +46,39 @@ pub fn is_enabled() -> bool {
         )
         .is_err()
         {
-            return false;
+            return None;
         }
-        let exists = RegQueryValueExW(hkey, w!("PulseMonitor"), None, None, None, None).is_ok();
+
+        let mut size_bytes = 0u32;
+        let mut command = None;
+        if RegQueryValueExW(
+            hkey,
+            w!("PulseMonitor"),
+            None,
+            None,
+            None,
+            Some(&mut size_bytes),
+        )
+        .is_ok()
+            && size_bytes >= 2
+        {
+            let mut buf = vec![0u16; (size_bytes as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                w!("PulseMonitor"),
+                None,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size_bytes),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                command = Some(String::from_utf16_lossy(&buf[..len]));
+            }
+        }
         let _ = RegCloseKey(hkey);
-        exists
+        command
     }
 }
 
@@ -89,6 +136,26 @@ mod tests {
         assert_eq!(
             format_run_command(&p),
             r#""C:\Program Files\Pulse Monitor\pulse-monitor.exe""#
+        );
+    }
+
+    #[test]
+    fn registered_command_must_point_at_this_exe() {
+        let exe = PathBuf::from(r"D:\pulse-monitor\target\release\pulse-monitor.exe");
+        assert!(command_matches(
+            r#""D:\pulse-monitor\target\release\pulse-monitor.exe""#,
+            &exe
+        ));
+        assert!(
+            command_matches(
+                r#""d:\PULSE-MONITOR\target\release\pulse-monitor.exe" "#,
+                &exe
+            ),
+            "case and trailing space do not matter"
+        );
+        assert!(
+            !command_matches(r#""D:\pulse-monitor\target\debug\pulse-monitor.exe""#, &exe),
+            "an entry for another build is not ours"
         );
     }
 }
