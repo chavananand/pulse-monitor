@@ -245,6 +245,8 @@ struct RowFrame {
     row: usize,
     y: f32,
     expand: f32,
+    /// Opacity of the meta line: quiet when idle, shown on hover or when expanded.
+    meta_alpha: f32,
 }
 
 impl RowFrame {
@@ -438,11 +440,13 @@ impl D2DRenderer {
             }
 
             let expand = animator.expand_progress();
+            let meta_alpha = animator.widget_hover().max(expand);
             let step = ROW_HEIGHT + ROW_DETAIL_HEIGHT * expand + ROW_GAP;
             let frame = |row: usize| RowFrame {
                 row,
                 y: TOP_PAD + step * row as f32,
                 expand,
+                meta_alpha,
             };
             self.draw_cpu_row(state, animator, frame(ROW_CPU))?;
             self.draw_status_dot(
@@ -840,9 +844,16 @@ impl D2DRenderer {
         }
     }
 
-    /// Meta line under the label, from `scratch_str`.
+    /// Meta line under the label, from `scratch_str`. Quiet when idle: hidden in compact
+    /// view until the pointer is over the widget.
     unsafe fn draw_row_meta(&mut self, frame: RowFrame) -> Result<()> {
+        if frame.meta_alpha < 0.01 {
+            return Ok(());
+        }
+        let mut color = self.colors.faint;
+        color.a *= frame.meta_alpha;
         unsafe {
+            self.brushes.scratch.SetColor(&color);
             self.draw_scratch_text(
                 row_slot(frame.row, FIELD_META),
                 PAD_X,
@@ -850,7 +861,7 @@ impl D2DRenderer {
                 190.0,
                 16.0,
                 &self.styles.meta.clone(),
-                &self.brushes.faint.clone(),
+                &self.brushes.scratch.clone(),
                 true,
             )
         }
@@ -1834,6 +1845,41 @@ mod tests {
             r.render(&state, &anim, true, false, 250.0, false)
                 .expect("repeat warm frame");
             assert_eq!(r.stats, before);
+
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Compact view hides meta lines until hovered; expanded view always shows them.
+    #[test]
+    fn meta_lines_are_quiet_when_idle() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let mut state = state_with_samples(&[10.0, 20.0]);
+            state.snapshot.memory.used_mb = Some(8 * 1024);
+            state.snapshot.memory.total_mb = Some(16 * 1024);
+            let mut compact = UiAnimator::new(false);
+            compact.set_snapshot(&state.snapshot, 0);
+            compact.advance(10_000);
+
+            r.render(&state, &compact, true, false, 196.0, false)
+                .expect("idle frame");
+            assert!(
+                r.text_cache[row_slot(ROW_RAM, FIELD_META)].layout.is_none(),
+                "idle compact view draws no meta line"
+            );
+
+            compact.set_widget_hovered(true, 0);
+            compact.advance(10_000);
+            r.render(&state, &compact, true, false, 196.0, false)
+                .expect("hovered frame");
+            assert_eq!(
+                r.text_cache[row_slot(ROW_RAM, FIELD_META)].text,
+                "8.0 / 16 GB"
+            );
 
             drop(r);
             let _ = DestroyWindow(hwnd);

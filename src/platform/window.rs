@@ -25,10 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOWPOS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenuEx, TranslateMessage, WINDOWPOS, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -37,6 +37,7 @@ use windows::core::{PCWSTR, Result, w};
 use crate::hardware::SystemTelemetrySource;
 use crate::monitoring::poller::TelemetryPoller;
 use crate::monitoring::{MonitorState, TelemetryCache};
+use crate::platform::occlusion::{self, OcclusionHooks, TIMER_OCCLUSION};
 use crate::platform::system_theme::SystemTheme;
 use crate::platform::tray::TrayIcon;
 use crate::platform::{acrylic, autostart};
@@ -49,6 +50,9 @@ use crate::ui::theme::{
 
 const TIMER_ANIM: usize = 2;
 const TIMER_RECOVER: usize = 3;
+/// While covered, re-check coverage this often in case a window event was missed.
+const TIMER_OCCLUSION_FALLBACK: usize = 5;
+const OCCLUSION_FALLBACK_MS: u32 = 2000;
 const ANIM_FRAME_MS: u32 = 16;
 /// Retry interval for rebuilding the renderer while the GPU driver is still resetting.
 const RECOVER_RETRY_MS: u32 = 1000;
@@ -120,6 +124,10 @@ struct WidgetApp {
     colors: ThemeColors,
     visible: bool,
     manual_pause: bool,
+    /// Other windows hide the widget completely: polling and drawing are paused.
+    covered: bool,
+    /// Window event hooks that trigger coverage checks; unhooked on drop.
+    _occlusion_hooks: OcclusionHooks,
     config: AppConfig,
     tray: TrayIcon,
     taskbar_created_msg: u32,
@@ -215,7 +223,7 @@ impl WidgetApp {
     /// sleep/resume, RDP). On failure the renderer is rebuilt once immediately;
     /// if that also fails, rebuilding is retried on a slow timer, never per frame.
     fn render(&mut self) {
-        if !self.visible {
+        if !self.visible || self.covered {
             return;
         }
         if self.renderer.is_none() {
@@ -372,32 +380,70 @@ impl WidgetApp {
 
     fn toggle_manual_pause(&mut self) {
         self.manual_pause = !self.manual_pause;
+        self.update_poller_state();
+        self.render();
+    }
+
+    /// Sensors are read only while someone can see the result: shown, not paused from
+    /// the menu, and not completely covered by other windows.
+    fn update_poller_state(&self) {
         if let Some(poller) = self.poller.as_ref() {
-            if self.manual_pause {
-                poller.pause();
-            } else if self.visible {
+            if self.visible && !self.manual_pause && !self.covered {
                 poller.resume();
+            } else {
+                poller.pause();
             }
         }
-        self.render();
+    }
+
+    /// Re-checks whether other windows hide the widget completely, pausing or resuming
+    /// polling and drawing on a change.
+    fn check_occlusion(&mut self) {
+        let covered = self.visible && occlusion::is_fully_covered(self.hwnd);
+        if covered != self.covered {
+            self.covered = covered;
+            if covered {
+                self.stop_anim_timer();
+            }
+            self.update_poller_state();
+            let title = if covered {
+                w!("Pulse Monitor (paused: covered)")
+            } else {
+                w!("Pulse Monitor")
+            };
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, title);
+            }
+            if !covered {
+                self.render();
+            }
+        }
+        unsafe {
+            if self.covered {
+                SetTimer(
+                    Some(self.hwnd),
+                    TIMER_OCCLUSION_FALLBACK,
+                    OCCLUSION_FALLBACK_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION_FALLBACK);
+            }
+        }
     }
 
     fn toggle_visibility(&mut self) {
         self.visible = !self.visible;
         unsafe {
             if self.visible {
-                if !self.manual_pause
-                    && let Some(poller) = self.poller.as_ref()
-                {
-                    poller.resume();
-                }
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.covered = false;
+                self.update_poller_state();
                 self.render();
+                occlusion::schedule_check(self.hwnd);
             } else {
                 self.stop_anim_timer();
-                if let Some(poller) = self.poller.as_ref() {
-                    poller.pause();
-                }
+                self.update_poller_state();
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
@@ -408,6 +454,7 @@ impl WidgetApp {
         self.config.layer = layer;
         apply_layer(self.hwnd, layer);
         self.persist_config();
+        occlusion::schedule_check(self.hwnd);
     }
 
     fn toggle_click_through(&mut self) {
@@ -536,6 +583,8 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
             colors,
             visible: true,
             manual_pause: false,
+            covered: false,
+            _occlusion_hooks: occlusion::install_hooks(hwnd),
             config,
             tray,
             taskbar_created_msg,
@@ -566,6 +615,8 @@ pub fn run(config: AppConfig) -> Result<RunExit> {
             borrowed.render();
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Start paused if the widget comes up already hidden behind windows.
+        occlusion::schedule_check(hwnd);
 
         let mut msg = MSG::default();
         // GetMessageW returns -1 on error, which must end the loop too.
@@ -771,8 +822,16 @@ impl WidgetApp {
                         if !still_running {
                             self.stop_anim_timer();
                         }
-                    } else if wparam.0 == TIMER_RECOVER && self.try_rebuild_renderer() {
-                        self.render();
+                    } else if wparam.0 == TIMER_RECOVER {
+                        if self.try_rebuild_renderer() {
+                            self.render();
+                        }
+                    } else if wparam.0 == TIMER_OCCLUSION {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_OCCLUSION);
+                        occlusion::check_started();
+                        self.check_occlusion();
+                    } else if wparam.0 == TIMER_OCCLUSION_FALLBACK {
+                        self.check_occlusion();
                     }
                     Reply::Handled(LRESULT(0))
                 }
@@ -852,6 +911,7 @@ impl WidgetApp {
                         self.dragging = false;
                         let _ = ReleaseCapture();
                         self.save_current_position();
+                        occlusion::schedule_check(self.hwnd);
                     } else if self.pending_toggle_click {
                         self.pending_toggle_click = false;
                         let _ = ReleaseCapture();
