@@ -1,0 +1,503 @@
+//! Frameless, focus-free, DPI-aware Windows 11 widget window and message loop.
+
+use std::time::Instant;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{w, PCWSTR, Result};
+
+use crate::hardware::mock::MockHardwareSource;
+use crate::hardware::TelemetrySource;
+use crate::monitoring::MonitorState;
+use crate::platform::acrylic;
+use crate::settings::AppConfig;
+use crate::ui::animator::UiAnimator;
+use crate::ui::renderer::D2DRenderer;
+use crate::ui::theme::{self, COMPACT_HEIGHT, EXPANDED_HEIGHT, WIDGET_WIDTH};
+
+const TIMER_POLL: usize = 1;
+const TIMER_ANIM: usize = 2;
+const ANIM_FRAME_MS: u32 = 16;
+
+const MENU_TOGGLE_VIEW: u32 = 1001;
+const MENU_EXIT: u32 = 1002;
+
+struct WidgetApp {
+    hwnd: HWND,
+    dpi: f32,
+    acrylic_active: bool,
+    expanded: bool,
+    source: MockHardwareSource,
+    monitor: MonitorState,
+    animator: UiAnimator,
+    renderer: D2DRenderer,
+    anim_timer_running: bool,
+    dragging: bool,
+    pending_toggle_click: bool,
+    tracking_mouse_leave: bool,
+    drag_start_cursor: POINT,
+    drag_start_win_pos: POINT,
+    last_phys_w: u32,
+    last_phys_h: u32,
+    start_time: Instant,
+}
+
+impl WidgetApp {
+    fn now_ms(&self) -> u64 {
+        self.start_time.elapsed().as_millis() as u64
+    }
+    fn logical_height(&self) -> f32 {
+        let p = self.animator.expand_progress();
+        COMPACT_HEIGHT + (EXPANDED_HEIGHT - COMPACT_HEIGHT) * p
+    }
+
+    fn dip_to_px(&self, dip: f32) -> i32 {
+        (dip * self.dpi / 96.0).round() as i32
+    }
+
+    fn px_to_dip(&self, px: i32) -> f32 {
+        px as f32 * 96.0 / self.dpi
+    }
+
+    fn current_phys_size(&self) -> (u32, u32) {
+        let w = self.dip_to_px(WIDGET_WIDTH).max(1) as u32;
+        let h = self.dip_to_px(self.logical_height()).max(1) as u32;
+        (w, h)
+    }
+
+    fn sync_window_size_if_needed(&mut self) {
+        let (phys_w, phys_h) = self.current_phys_size();
+        if phys_w != self.last_phys_w || phys_h != self.last_phys_h {
+            self.last_phys_w = phys_w;
+            self.last_phys_h = phys_h;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    phys_w as i32,
+                    phys_h as i32,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = self.renderer.resize(phys_w, phys_h, self.dpi);
+        }
+    }
+
+    fn render(&mut self) {
+        self.sync_window_size_if_needed();
+        let logical_h = self.logical_height();
+        let _ = self
+            .renderer
+            .render(&self.monitor, &self.animator, self.acrylic_active, logical_h);
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_running {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_FRAME_MS, None);
+            }
+            self.anim_timer_running = true;
+        }
+    }
+
+    fn stop_anim_timer(&mut self) {
+        if self.anim_timer_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.anim_timer_running = false;
+        }
+    }
+
+    fn sample_and_animate(&mut self) {
+        let now = self.now_ms();
+        let snap = self.source.sample();
+        self.monitor.update(snap.clone());
+        self.animator.set_snapshot(&snap, now);
+        self.ensure_anim_timer();
+        self.render();
+    }
+
+    fn toggle_expanded(&mut self) {
+        let now = self.now_ms();
+        self.expanded = !self.expanded;
+        self.animator.set_expanded(self.expanded, now);
+        self.ensure_anim_timer();
+        self.render();
+    }
+
+    fn show_context_menu(&mut self) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let view_flags = MF_STRING | if self.expanded { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, view_flags, MENU_TOGGLE_VIEW as usize, w!("Expanded View"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Exit"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenuEx(
+                menu,
+                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD).0,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+
+            if cmd.0 as u32 == MENU_TOGGLE_VIEW {
+                self.toggle_expanded();
+            } else if cmd.0 as u32 == MENU_EXIT {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+pub fn run(config: AppConfig) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = w!("PulseMonitorWidgetClass");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let sys_dpi = GetDpiForSystem().max(96) as f32;
+        let expanded = !config.compact_view;
+        let initial_logical_h = if expanded {
+            EXPANDED_HEIGHT
+        } else {
+            COMPACT_HEIGHT
+        };
+        let init_w = (WIDGET_WIDTH * sys_dpi / 96.0).round() as i32;
+        let init_h = (initial_logical_h * sys_dpi / 96.0).round() as i32;
+        let (init_x, init_y) = default_top_right_position(init_w, sys_dpi);
+
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name,
+            w!("Pulse Monitor"),
+            WS_POPUP,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )?;
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let phys_w = (WIDGET_WIDTH * dpi / 96.0).round().max(1.0) as u32;
+        let phys_h = (initial_logical_h * dpi / 96.0).round().max(1.0) as u32;
+        if phys_w as i32 != init_w || phys_h as i32 != init_h {
+            let (nx, ny) = default_top_right_position(phys_w as i32, dpi);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                nx,
+                ny,
+                phys_w as i32,
+                phys_h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+
+        let acrylic_active = acrylic::configure_backdrop(hwnd);
+        let renderer = D2DRenderer::new(hwnd, phys_w, phys_h, dpi)?;
+
+        let mut source = MockHardwareSource::new();
+        let mut monitor = MonitorState::default();
+        // Prime sparkline history so expanded view displays a full-width curve immediately.
+        for _ in 0..crate::monitoring::SPARKLINE_CAPACITY {
+            monitor.update(source.sample());
+        }
+        let start_time = Instant::now();
+        let mut animator = UiAnimator::new(expanded);
+        animator.set_snapshot(&monitor.snapshot, 0);
+
+        let app = Box::new(WidgetApp {
+            hwnd,
+            dpi,
+            acrylic_active,
+            expanded,
+            source,
+            monitor,
+            animator,
+            renderer,
+            anim_timer_running: false,
+            dragging: false,
+            pending_toggle_click: false,
+            tracking_mouse_leave: false,
+            drag_start_cursor: POINT::default(),
+            drag_start_win_pos: POINT::default(),
+            last_phys_w: phys_w,
+            last_phys_h: phys_h,
+            start_time,
+        });
+
+        let app_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+
+        // Start polling timer and animate initial bar fill
+        SetTimer(Some(hwnd), TIMER_POLL, config.poll_interval_ms as u32, None);
+        (*app_ptr).ensure_anim_timer();
+        (*app_ptr).render();
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        Ok(())
+    }
+}
+
+unsafe fn default_top_right_position(win_w: i32, dpi: f32) -> (i32, i32) {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let margin = (18.0 * dpi / 96.0).round() as i32;
+            let x = info.rcWork.right - win_w - margin;
+            let y = info.rcWork.top + margin;
+            return (x, y);
+        }
+        (100, 100)
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_CREATE {
+            return LRESULT(0);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetApp;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let app = &mut *ptr;
+
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+
+            WM_NCHITTEST => {
+                // Keep client hit-testing uniform; dragging is handled manually with SWP_NOACTIVATE.
+                LRESULT(1) // HTCLIENT
+            }
+
+            WM_PAINT => {
+                app.render();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_TIMER => {
+                match wparam.0 {
+                    TIMER_POLL => app.sample_and_animate(),
+                    TIMER_ANIM => {
+                        let now = app.now_ms();
+                        let still_running = app.animator.advance(now);
+                        app.render();
+                        if !still_running {
+                            app.stop_anim_timer();
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+
+            WM_LBUTTONDOWN => {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x_dip = app.px_to_dip(x_px);
+                let y_dip = app.px_to_dip(y_px);
+
+                if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                    app.pending_toggle_click = true;
+                    SetCapture(hwnd);
+                } else {
+                    app.pending_toggle_click = false;
+                    app.dragging = true;
+                    let _ = GetCursorPos(&mut app.drag_start_cursor);
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    app.drag_start_win_pos = POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    };
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+
+            WM_MOUSEMOVE => {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+                if app.dragging {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        let dx = cursor.x - app.drag_start_cursor.x;
+                        let dy = cursor.y - app.drag_start_cursor.y;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            app.drag_start_win_pos.x + dx,
+                            app.drag_start_win_pos.y + dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                } else {
+                    if !app.tracking_mouse_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            app.tracking_mouse_leave = true;
+                        }
+                    }
+
+                    let x_dip = app.px_to_dip(x_px);
+                    let y_dip = app.px_to_dip(y_px);
+                    let hovered = theme::toggle_button_rect().contains(x_dip, y_dip);
+                    let now = app.now_ms();
+                    app.animator.set_toggle_hovered(hovered, now);
+                    if app.animator.is_animating() {
+                        app.ensure_anim_timer();
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_MOUSELEAVE => {
+                app.tracking_mouse_leave = false;
+                let now = app.now_ms();
+                app.animator.set_toggle_hovered(false, now);
+                if app.animator.is_animating() {
+                    app.ensure_anim_timer();
+                }
+                LRESULT(0)
+            }
+
+            WM_LBUTTONUP => {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x_dip = app.px_to_dip(x_px);
+                let y_dip = app.px_to_dip(y_px);
+
+                if app.dragging {
+                    app.dragging = false;
+                    let _ = ReleaseCapture();
+                } else if app.pending_toggle_click {
+                    app.pending_toggle_click = false;
+                    let _ = ReleaseCapture();
+                    if theme::toggle_button_rect().contains(x_dip, y_dip) {
+                        app.toggle_expanded();
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_RBUTTONUP => {
+                app.show_context_menu();
+                LRESULT(0)
+            }
+
+            WM_DPICHANGED => {
+                let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32 as f32;
+                app.dpi = new_dpi.max(96.0);
+                let suggested = &*(lparam.0 as *const RECT);
+                let (phys_w, phys_h) = app.current_phys_size();
+                app.last_phys_w = phys_w;
+                app.last_phys_h = phys_h;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    phys_w as i32,
+                    phys_h as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = app.renderer.resize(phys_w, phys_h, app.dpi);
+                app.render();
+                LRESULT(0)
+            }
+
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                app.acrylic_active = acrylic::configure_backdrop(hwnd);
+                app.render();
+                LRESULT(0)
+            }
+
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_POLL);
+                app.stop_anim_timer();
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
