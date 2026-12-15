@@ -20,6 +20,16 @@ fn main() {
         show_fatal_error(&format!("Pulse Monitor stopped unexpectedly.\n\n{info}"));
     }));
 
+    // Started from outside the install folder: offer to install or update, then hand
+    // over to the installed copy. Debug builds skip this.
+    if !platform::install::handle_launch() {
+        return;
+    }
+    // One widget per session: a second launch of the installed copy just exits.
+    let Some(_instance) = platform::install::claim_single_instance() else {
+        return;
+    };
+
     // Restarts beyond this many per minute mean something is wrong: stop, don't spin.
     const MAX_RESTARTS_PER_MINUTE: usize = 5;
     let mut restarts: Vec<Instant> = Vec::new();
