@@ -9,7 +9,7 @@
   <Identity
     Name="AnandChavan.PulseMonitorWidget"
     Publisher="CN=DD168725-EFBB-4B42-8D93-693D4DE1F71A"
-    Version="0.1.0.0"
+    Version="0.1.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -22,9 +22,10 @@ fn fmt_opt<T: std::fmt::Display>(val: Option<T>, suffix: &str) -> String {
 fn print_snapshot(label: &str, s: &HardwareSnapshot) {
     println!("=== {label} ===");
     println!(
-        "CPU : {} | util={} | clock={} | temp={} | power={}",
+        "CPU : {} | util={} | busiest thread={} | clock={} | temp={} | power={}",
         s.cpu.name.as_deref().unwrap_or("N/A"),
         fmt_opt(s.cpu.utilization_pct.map(|v| format!("{v:.1}")), "%"),
+        fmt_opt(s.cpu.busiest_thread_pct.map(|v| format!("{v:.1}")), "%"),
         fmt_opt(s.cpu.clock_mhz, " MHz"),
         fmt_opt(s.cpu.temperature_c.map(|v| format!("{v:.1}")), " C"),
         fmt_opt(s.cpu.power_watts.map(|v| format!("{v:.1}")), " W"),

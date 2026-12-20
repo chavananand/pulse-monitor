@@ -4,6 +4,7 @@
 
 pub mod cpu;
 pub mod cpu_power;
+pub mod cpu_thread;
 pub mod gpu;
 pub mod gpu_amd;
 pub mod gpu_engine;
@@ -29,7 +30,11 @@ pub struct HardwareSnapshot {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuMetrics {
     pub name: Option<Arc<str>>,
+    /// Busy time across all logical processors, as Task Manager shows it.
     pub utilization_pct: Option<f32>,
+    /// Share of one logical processor used by the busiest thread: near 100% with a moderate
+    /// total means an app is limited by one thread, which the total hides.
+    pub busiest_thread_pct: Option<f32>,
     pub temperature_c: Option<f32>,
     pub clock_mhz: Option<u32>,
     pub power_watts: Option<f32>,

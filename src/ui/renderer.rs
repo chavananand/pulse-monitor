@@ -839,6 +839,11 @@ impl D2DRenderer {
             if frame.detail_alpha() > 0.0 {
                 let name = cpu.name.as_deref().unwrap_or("");
                 self.draw_detail(frame, FIELD_DETAIL_LEFT, name)?;
+                self.scratch_str.clear();
+                if let Some(pct) = cpu.busiest_thread_pct {
+                    let _ = write!(self.scratch_str, "Busiest thread {pct:.0}%");
+                }
+                self.draw_scratch_detail(frame, FIELD_DETAIL_RIGHT)?;
             }
         }
         Ok(())
@@ -1934,6 +1939,44 @@ mod tests {
         };
         format_cpu_meta(&mut out, &with_temp);
         assert_eq!(out, "64°C\u{2002}\u{2002}4.02 GHz\u{2002}\u{2002}51 W");
+    }
+
+    #[test]
+    fn expanded_cpu_row_shows_busiest_thread() {
+        unsafe {
+            let hwnd = test_window();
+            let mut r =
+                D2DRenderer::new(hwnd, 304, 292, 96.0, ThemeColors::dark(None)).expect("renderer");
+            let slot = row_slot(ROW_CPU, FIELD_DETAIL_RIGHT);
+            let mut state = state_with_samples(&[60.0]);
+            state.snapshot.cpu.name = Some("Intel Core i5-12400F".into());
+            for (core, want) in [
+                (Some(97.4), "Busiest thread 97%"),
+                (Some(100.0), "Busiest thread 100%"),
+                (None, ""),
+            ] {
+                state.snapshot.cpu.busiest_thread_pct = core;
+                let anim = settled_animator(&state);
+                r.render(
+                    &state,
+                    &anim,
+                    false,
+                    false,
+                    292.0,
+                    false,
+                    &HeaderText::default(),
+                )
+                .expect("frame");
+                assert_eq!(r.text_cache[slot].text, want);
+                let name = r.text_width(row_slot(ROW_CPU, FIELD_DETAIL_LEFT));
+                assert!(
+                    name + r.text_width(slot) + 8.0 <= RowFrame::width(),
+                    "overlaps CPU name"
+                );
+            }
+            drop(r);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]

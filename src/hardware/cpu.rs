@@ -1,7 +1,7 @@
 //! CPU telemetry collector:
 //! - Model name via Registry (`ProcessorNameString`)
-//! - Overall utilization via PDH `% Processor Utility` (what Task Manager shows), with a
-//!   `GetSystemTimes` differential as fallback
+//! - Overall utilization (busy time, as in Task Manager) via a `GetSystemTimes` differential
+//! - Busiest single thread via `cpu_thread`
 //! - Active boost clock via reused PDH `\Processor Information(_Total)\% Processor Performance`
 //! - Package power via the Windows Energy Meter counters when available (`cpu_power`)
 //! - Optional temperature hook (returns `None` in pure driverless user-mode)
@@ -26,6 +26,7 @@ use windows::core::{PCWSTR, w};
 
 use super::CpuMetrics;
 use super::cpu_power::EnergyMeterPowerProvider;
+use super::cpu_thread::BusiestThread;
 
 /// Optional supplemental provider for CPU temperature and package power (e.g., future PawnIO).
 pub trait CpuSupplementalProvider: Send {
@@ -87,20 +88,9 @@ fn compute_utilization(prev: CpuTimesSnapshot, curr: CpuTimesSnapshot) -> Option
     Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-/// Readings from one PDH collection.
-#[derive(Debug, Default, Clone, Copy)]
-struct PdhCpuSample {
-    /// `% Processor Performance`: current speed as a percentage of base clock.
-    performance_pct: Option<f64>,
-    /// `% Processor Utility`: Task Manager's CPU %, busy time scaled by clock speed.
-    utility_pct: Option<f64>,
-}
-
 struct PdhPerformanceCounter {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
-    /// Optional: older Windows builds lack `% Processor Utility`.
-    utility: Option<PDH_HCOUNTER>,
     primed: bool,
 }
 
@@ -127,20 +117,10 @@ impl PdhPerformanceCounter {
                 return None;
             }
 
-            let mut utility = PDH_HCOUNTER::default();
-            let utility = (PdhAddEnglishCounterW(
-                query,
-                w!("\\Processor Information(_Total)\\% Processor Utility"),
-                0,
-                &mut utility,
-            ) == 0)
-                .then_some(utility);
-
             let primed = PdhCollectQueryData(query) == 0;
             Some(Self {
                 query,
                 counter,
-                utility,
                 primed,
             })
         }
@@ -152,21 +132,18 @@ impl PdhPerformanceCounter {
         }
     }
 
-    /// Collects once and reads both counters (rate counters: the first collection after
-    /// open or reprime only sets the baseline).
-    fn sample(&mut self) -> PdhCpuSample {
+    /// Current speed as a percentage of base clock. Rate counter: the first collection after
+    /// open or reprime only sets the baseline.
+    fn sample(&mut self) -> Option<f64> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return PdhCpuSample::default();
+                return None;
             }
             if !self.primed {
                 self.primed = true;
-                return PdhCpuSample::default();
+                return None;
             }
-            PdhCpuSample {
-                performance_pct: read_double(self.counter).filter(|pct| *pct > 0.0),
-                utility_pct: self.utility.and_then(|c| read_double(c)),
-            }
+            read_double(self.counter).filter(|pct| *pct > 0.0)
         }
     }
 }
@@ -180,13 +157,6 @@ unsafe fn read_double(counter: PDH_HCOUNTER) -> Option<f64> {
     }
     let value = unsafe { val.Anonymous.doubleValue };
     (value.is_finite() && value >= 0.0).then_some(value)
-}
-
-/// CPU % shown in the widget: Task Manager's utility when available, else busy time.
-fn pick_utilization(utility_pct: Option<f64>, busy_time_pct: Option<f32>) -> Option<f32> {
-    utility_pct
-        .map(|pct| pct.clamp(0.0, 100.0) as f32)
-        .or(busy_time_pct)
 }
 
 impl Drop for PdhPerformanceCounter {
@@ -204,6 +174,7 @@ pub struct CpuCollector {
     base_mhz: Option<u32>,
     prev_times: Option<CpuTimesSnapshot>,
     pdh_perf: Option<PdhPerformanceCounter>,
+    busiest_thread: BusiestThread,
     supplemental: Box<dyn CpuSupplementalProvider>,
 }
 
@@ -228,6 +199,7 @@ impl CpuCollector {
             base_mhz,
             prev_times,
             pdh_perf,
+            busiest_thread: BusiestThread::new(),
             supplemental,
         }
     }
@@ -237,11 +209,12 @@ impl CpuCollector {
         if let Some(pdh) = self.pdh_perf.as_mut() {
             pdh.reprime();
         }
+        self.busiest_thread.reset_baseline();
         self.supplemental.reset_baseline();
     }
 
     pub fn sample(&mut self) -> CpuMetrics {
-        let busy_time_pct = match (self.prev_times, CpuTimesSnapshot::capture()) {
+        let utilization_pct = match (self.prev_times, CpuTimesSnapshot::capture()) {
             (Some(prev), Some(curr)) => {
                 let util = compute_utilization(prev, curr);
                 if util.is_some() {
@@ -256,13 +229,11 @@ impl CpuCollector {
             _ => None,
         };
 
-        let pdh = self
+        let performance_pct = self
             .pdh_perf
             .as_mut()
-            .map(PdhPerformanceCounter::sample)
-            .unwrap_or_default();
-        let utilization_pct = pick_utilization(pdh.utility_pct, busy_time_pct);
-        let clock_mhz = match (self.base_mhz, pdh.performance_pct) {
+            .and_then(PdhPerformanceCounter::sample);
+        let clock_mhz = match (self.base_mhz, performance_pct) {
             (Some(base), Some(pct)) => Some((base as f64 * (pct / 100.0)).round() as u32),
             _ => None,
         };
@@ -272,6 +243,7 @@ impl CpuCollector {
         CpuMetrics {
             name: self.name.clone(),
             utilization_pct,
+            busiest_thread_pct: self.busiest_thread.sample(),
             temperature_c,
             clock_mhz,
             power_watts,
@@ -503,20 +475,19 @@ mod tests {
         assert_eq!(m.power_watts, None);
     }
 
+    /// The headline must stay plain busy time, as in Task Manager: scaling by clock speed
+    /// pinned it at 100% under turbo while a third of the CPU was idle.
     #[test]
-    fn utilization_prefers_task_manager_utility_and_caps_it() {
-        assert_eq!(pick_utilization(Some(28.2), Some(16.5)), Some(28.2));
-        assert_eq!(pick_utilization(Some(131.0), Some(90.0)), Some(100.0));
-        assert_eq!(
-            pick_utilization(Some(0.0), Some(3.0)),
-            Some(0.0),
-            "0% is a real reading"
-        );
-        assert_eq!(
-            pick_utilization(None, Some(16.5)),
-            Some(16.5),
-            "fallback to busy time"
-        );
-        assert_eq!(pick_utilization(None, None), None);
+    fn headline_is_busy_time() {
+        let mut collector = CpuCollector::new();
+        let before = CpuTimesSnapshot::capture().unwrap();
+        collector.reset_baseline();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let m = collector.sample();
+        let after = CpuTimesSnapshot::capture().unwrap();
+        let busy = compute_utilization(before, after).unwrap();
+        let shown = m.utilization_pct.unwrap();
+        assert!((shown - busy).abs() < 5.0, "shown {shown}, busy {busy}");
+        assert!(m.busiest_thread_pct.is_some());
     }
 }

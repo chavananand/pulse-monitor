@@ -46,6 +46,7 @@ impl TelemetrySource for MockHardwareSource {
             cpu: CpuMetrics {
                 name: Some("Intel Core i5-12400F".into()),
                 utilization_pct: Some(cpu_util),
+                busiest_thread_pct: Some((cpu_util * 1.4).min(100.0)),
                 temperature_c: Some(cpu_temp),
                 clock_mhz: Some(cpu_clock),
                 power_watts: Some(cpu_watts),

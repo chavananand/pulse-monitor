@@ -14,7 +14,7 @@ A minimal, low-overhead Windows 11 desktop performance widget built in Rust.
 - **Language:** Rust
 - **UI & Desktop Shell:** Native Win32 + Direct2D + DirectWrite + Windows 11 DWM Acrylic (`windows` crate)
 - **Hardware Monitoring:**
-  - **CPU:** `GetSystemTimes` (utilization) + PDH `% Processor Performance` (boost clock) + PDH `Energy Meter` RAPL counters (package power, no driver or admin) + optional PawnIO provider (temperature)
+  - **CPU:** `GetSystemTimes` (utilization, matches current Task Manager) + `NtQuerySystemInformation` (busiest thread) + PDH `% Processor Performance` (boost clock) + PDH `Energy Meter` RAPL counters (package power, no driver or admin) + optional PawnIO provider (temperature)
   - **GPU:** `nvml-wrapper` (NVIDIA), ADLX + D3DKMT fallback (AMD / generic)
   - **Memory:** `GlobalMemoryStatusEx`
 - **Configuration:** `%LOCALAPPDATA%\pulse-monitor\config.toml` (`serde` + `toml`)
